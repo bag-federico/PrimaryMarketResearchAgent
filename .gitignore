@@ -1,0 +1,8 @@
+.env
+__pycache__/
+*.pyc
+reports/
+*.egg-info/
+.venv/
+tts_venv/
+models/

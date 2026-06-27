@@ -1,0 +1,20 @@
+langgraph>=0.2.0
+langchain-community>=0.2.0
+langchain-core>=0.2.0
+langchain-openai>=0.2.0
+pydantic>=2.0
+python-dotenv>=1.0.0
+
+# Local aivoice package (install via: pip install /Users/federicobaguear/AIVoice)
+# aivoice>=1.6.0
+
+# aivoice dependencies (auto-installed with aivoice package)
+livekit-agents>=1.0.0
+livekit-plugins-openai>=1.0.0
+livekit-plugins-silero>=1.0.0
+numpy>=1.24.0
+soundfile>=0.12.0
+
+# Optional: semantic topic matching fallback (Phase 33)
+# Installed via: pip install sentence-transformers
+# Gracefully degrades to keyword matching if not available
