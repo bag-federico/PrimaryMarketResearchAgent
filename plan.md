@@ -1898,3 +1898,549 @@ Across **Phase 17** (Testing & Observability) and **Phase 22** (LangGraph Pipeli
 | **33** | Coverage accuracy | LOW-MEDIUM | Better fallback when LLM fails | Medium |
 | **34** | Closing optimization | LOW | Saves 2-5s, eliminates unnecessary LLM call | Low |
 | **35** | Test quality | LOW | Better test assertions, faster test execution | Low |
+| **36-38** | Web dashboard | HIGH | Full-stack respondent + researcher interfaces | High |
+
+---
+
+## Phase 35a: Web Backend & Transport Layer
+
+**Goal:** Establish the HTTP + WebSocket server that the web dashboard will connect to. The project is currently a CLI-only application with no web server, no API layer, and no transport for real-time state updates.
+
+**Files:** `src/api/server.py`, `src/api/routes.py`, `src/api/websocket.py`, `src/api/auth.py`, `pyproject.toml` (or `requirements.txt`), `src/main.py` (modified)
+
+**Status: NOT STARTED**
+
+### Why this is a prerequisite
+
+The existing codebase has:
+- No HTTP server (no FastAPI/Flask/starlette in dependencies)
+- No API endpoints
+- No WebSocket support
+- No authentication
+- No way to push `InterviewState` changes to a frontend
+- No way to launch/manage interviews from the web
+
+All three dashboard phases (36, 37, 38) depend on this foundation.
+
+### Architecture
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                        Frontend                          │
+│  ┌─────────────────────┐  ┌──────────────────────────┐  │
+│  │ Respondent Focus    │  │ Researcher Control Room  │  │
+│  │ Mode (React)        │  │ (React)                  │  │
+│  │                     │  │                          │  │
+│  │ LiveKit Client      │  │ WebSocket → State Stream │  │
+│  │ → LiveKit Server    │  │ → topic_coverage         │  │
+│  │                     │  │ → urgency_level          │  │
+│  └─────────┬───────────┘  └──────────┬───────────────┘  │
+│            │                         │                   │
+│            │ HTTP + LiveKit WS       │ HTTP + WS         │
+│            └──────────┬──────────────┘                   │
+│                       ▼                                  │
+│            ┌───────────────────────┐                     │
+│            │  FastAPI Server       │                     │
+│            │  (src/api/)           │                     │
+│            │                       │                     │
+│            │  REST: /interviews    │                     │
+│            │  WS:  /ws/researcher  │                     │
+│            │  Auth: JWT            │                     │
+│            └──────────┬────────────┘                     │
+│                       │                                  │
+│                       ▼                                  │
+│            ┌───────────────────────┐                     │
+│            │  LangGraph App        │                     │
+│            │  (existing src/)      │                     │
+│            └───────────────────────┘                     │
+```
+
+### What was done:
+
+1. **Add web dependencies** to `requirements.txt`:
+   - `fastapi>=0.115.0` — HTTP API framework
+   - `uvicorn[standard]>=0.32.0` — ASGI server
+   - `websockets>=14.0` — WebSocket support (FastAPI dep, but pinned explicitly)
+   - `python-jose[cryptography]>=3.3.0` — JWT token handling
+   - `passlib[bcrypt]>=1.7.4` — password hashing for researcher auth
+   - `livekit-client>=2.0.0` — React frontend SDK (listed in `frontend/package.json` instead)
+
+2. **Create `src/api/__init__.py`** — Package init with `create_api_app()` factory function.
+
+3. **Create `src/api/server.py`** — ASGI application setup:
+   - `create_api_app()` creates FastAPI app with CORS middleware (allows `localhost:5173` for dev Vite)
+   - Mounts static files for the built React frontend (`app.mount("/static", StaticFiles(directory="frontend/dist/static"), name="static")`)
+   - Includes health check endpoint: `GET /health` → `{"status": "ok", "interviews_running": count}`
+   - Runs via `uvicorn src.api.server:create_app --factory --host 0.0.0.0 --port 8000`
+
+4. **Create `src/api/routes.py`** — REST API endpoints:
+   - `GET /api/interviews` — List all interviews (from LangGraph checkpoints + report files)
+   - `GET /api/interviews/{id}` — Get interview state + report
+   - `POST /api/interviews` — Start a new interview (accepts `topics`, `time_allocated_mins`, `template_path`)
+   - `POST /api/interviews/{id}/stop` — Stop a running interview
+   - `GET /api/reports` — List generated reports
+   - `GET /api/reports/{id}` — Get report (md + json)
+   - `POST /api/aggregate` — Trigger aggregation on a directory
+   - `GET /api/aggregate/{id}` — Get aggregated report
+
+5. **Create `src/api/websocket.py`** — WebSocket state broadcaster:
+   - `WebSocketDisconnect` handler for `/ws/researcher/{interview_id}`
+   - Maintains a `dict[interview_id, set[WebSocket]]` of connected researcher clients
+   - On each LangGraph state update (via a callback hook in `listen_and_evaluate_node`), broadcasts a snapshot to all connected clients for that interview
+   - Snapshot format: `{topic_coverage, urgency_level, time_elapsed_mins, turn_count, current_topic, conversation_summary, completeness_score, last_user_response, last_interviewer_utterance}`
+   - Respondent WebSocket: `/ws/respondent/{session_id}` — pushes VAD status, topic transitions, and prompts; does NOT expose full state (privacy)
+
+6. **Create `src/api/auth.py`** — Researcher authentication:
+   - Simple API key auth (configurable via `RESEARCHER_API_KEY` env var) for production
+   - Basic username/password with JWT tokens for development
+   - Middleware: `APIKeyQueryParameter` + `Authorization: Bearer` header support
+   - JWT secret configurable via `JWT_SECRET` env var
+
+7. **Integrate with existing `src/graph.py`**:
+   - Add `state_callback` parameter to `run_interview_async()` — a callable invoked after each node execution
+   - The callback serializes the state snapshot and puts it on an `asyncio.Queue`
+   - A background task in `src/api/server.py` drains the queue and broadcasts to WebSocket clients
+   - Interview lifecycle: start via `POST /api/interviews` → launches `run_interview_async()` in a background `asyncio.Task` → tracks by interview ID
+
+8. **Modify `src/main.py`**:
+   - Add `--serve` flag — runs the FastAPI server instead of CLI interview
+   - Existing CLI behavior preserved when `--serve` is not used
+   - `--serve` starts: API server + optional embedded interview launcher
+
+9. **Add `completeness_score` population** in `listen_and_evaluate_node`:
+   - The `completeness_score` field exists in `InterviewState` (schema.py:95) but is not currently populated
+   - Compute from evaluator output: `response_complete ? min(100, 40 + topic_confidence.get(current_topic, 50)) : max(0, 30 - turn_count * 5)`
+   - Store in returned state dict
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `src/api/__init__.py` | Package init, `create_api_app()` factory |
+| `src/api/server.py` | FastAPI app, CORS, static files, health check |
+| `src/api/routes.py` | REST endpoints for interviews, reports, aggregation |
+| `src/api/websocket.py` | WebSocket broadcaster for real-time state |
+| `src/api/auth.py` | JWT/token auth for researcher access |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `requirements.txt` | Add FastAPI, uvicorn, websockets, python-jose, passlib |
+| `src/graph.py` | Add `state_callback` parameter, invoke after each node |
+| `src/nodes.py` | Populate `completeness_score` in `listen_and_evaluate_node` |
+| `src/main.py` | Add `--serve` flag, API server entry point |
+| `src/schema.py` | (No changes needed — `completeness_score` already defined) |
+
+### Testing
+
+- **API health check** — `GET /health` returns `{"status": "ok"}`
+- **Interview start** — `POST /api/interviews` with valid topics returns interview ID
+- **WebSocket connect** — researcher connects to `/ws/researcher/{id}`, receives initial state snapshot
+- **State broadcast** — each graph step triggers a broadcast to connected clients
+- **Auth** — unauthenticated requests to `/api/interviews` return 401; valid token returns 200
+
+### Interview Lifecycle
+
+```
+POST /api/interviews {topics: [...], time: 15}
+  → Launches run_interview_async() as asyncio.Task
+  → Returns {interview_id: "abc123", status: "running"}
+
+WebSocket /ws/researcher/abc123
+  → Receives state snapshots after each graph step
+
+POST /api/interviews/abc123/stop
+  → Calls stop_interview() → triggers generate_closing → generate_report
+
+GET /api/reports/abc123
+  → Returns generated .md and .json reports
+```
+
+---
+
+## Phase 36: Respondent "Focus Mode"
+
+**Goal:** Create a minimalist, distraction-free interface for the interviewee to ensure high-quality spoken data collection while maintaining the "Full Privacy" value proposition.
+
+**Files:** `frontend/` (new directory), `frontend/package.json`, `frontend/src/`
+
+**Status: NOT STARTED**
+
+### Design Rationale
+
+The respondent interface must eliminate every possible source of cognitive load. The user is speaking into a browser — they need to know only three things: (1) the AI is listening, (2) the AI is speaking, (3) what topic is next. Everything else is researcher concern.
+
+### Core Components
+
+1. **LiveKit Voice Integration** (`frontend/src/components/LiveKitVoice.tsx`):
+   - Uses `@livekit/components-react` for audio capture and playback
+   - Connects to the same LiveKit server as `LiveKitVoiceInterface` (configured via env)
+   - Handles `RoomEvent.TrackSubscribed` for AI speech playback
+   - Handles `RoomEvent.TrackPublished` for user mic upload
+   - Manages `Participant.isSpeaking` state for VAD feedback
+   - **Connection flow**: On page load, creates a LiveKit room connection → joins room as "respondent-{session_id}" → subscribes to AI tracks → publishes mic track
+
+2. **Pulsing Mic Indicator** (`frontend/src/components/MicPulse.tsx`):
+   - SVG-based concentric circle animation
+   - Three states:
+     - **Idle** (gray, static): mic muted, waiting
+     - **Listening** (green, pulsing): VAD active, recording — `animate` ring radius expands from center with CSS `@keyframes pulse`
+     - **Speaking** (blue, solid): AI is talking, mic muted
+   - State driven by LiveKit `Participant.isSpeaking` + track publication state
+   - Animation: 2s ease-in-out cycle, 3 rings, opacity fade — matches the rhythm of natural speech
+
+3. **"Previously Covered" Digest** (`frontend/src/components/CoverageDigest.tsx`):
+   - Side panel (collapsible, right edge) rendering `conversation_summary` from WebSocket state
+   - Shows 2-3 sentence per-topic digest from the sliding window
+   - Auto-collapses after 10 seconds to minimize distraction
+   - Toggle button (info icon) to expand/collapse
+   - **Privacy note**: Only shows summarized topics, not verbatim transcripts
+
+4. **Natural Transition Cues** (`frontend/src/components/TopicTransition.tsx`):
+   - Full-screen text overlay triggered when `previous_topic` ≠ `current_topic`
+   - Uses `TRANSITION_TEMPLATES` from `src/prompts.py` (new) — e.g., "Now let's talk about {topic}"
+   - Fades in over 300ms, fades out over 500ms after 3 seconds
+   - Only shown once per topic switch (debounced)
+   - Requires new state field: `topic_transition_text: str | None` in `InterviewState`
+
+5. **Connection Status Bar** (`frontend/src/components/ConnectionStatus.tsx`):
+   - Top-of-screen indicator showing connection quality
+   - States: connecting → connected → degraded → reconnected
+   - Uses LiveKit `RoomEvent.ConnectionQuality` events
+   - If disconnected > 10s, shows retry message and auto-reconnects
+
+### State Flow
+
+```
+Page load → /api/interviews (list active) or create new
+  → LiveKit connect (room: respondent-{id})
+  → WebSocket subscribe to /ws/respondent/{id}
+  → Show MicPulse (listening state)
+  → AI speaks via LiveKit track
+  → User speaks → LiveKit captures → sends to backend
+  → State updates via WebSocket → update MicPulse, CoverageDigest
+  → Topic switch → TopicTransition overlay
+  → Interview ends → show thank you screen
+```
+
+### Tests Needed
+
+1. **E2E Voice Latency** — Measure time from speech stop to "Pulsing Mic" deactivation using a synthetic audio test file. Target: < 500ms.
+2. **State Sync Test** — Mock WebSocket, verify `conversation_summary` updates in UI within 500ms of a state event. Use `@testing-library/react` `waitFor`.
+3. **Visual Cue Trigger** — Unit test for `TopicTransition` showing/hiding based on `previous_topic` vs `current_topic` state change. Render with `@testing-library/react`, assert `data-testid="topic-transition"` appears/disappears.
+4. **MicPulse State Machine** — Test all three states (idle/listening/speaking) and transitions. Mock LiveKit `Participant.isSpeaking`.
+
+### Documentation Updates
+
+- **README.md**: Add "Respondent Interface" section under Capabilities
+- **LangGraph Architecture Guide**: Document the WebSocket/data-channel flow used to push `conversation_summary` and VAD status to the client. Add a "Respondent Session" subsection under Voice Interface Abstraction.
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `frontend/package.json` | React + Vite + LiveKit deps |
+| `frontend/tsconfig.json` | TypeScript config |
+| `frontend/vite.config.ts` | Vite config, proxy to FastAPI |
+| `frontend/index.html` | Entry HTML |
+| `frontend/src/main.tsx` | App entry, Router setup |
+| `frontend/src/App.tsx` | Root component, route definitions |
+| `frontend/src/components/MicPulse.tsx` | SVG pulsing mic indicator |
+| `frontend/src/components/LiveKitVoice.tsx` | LiveKit room connection, audio pipeline |
+| `frontend/src/components/CoverageDigest.tsx` | Conversation summary side panel |
+| `frontend/src/components/TopicTransition.tsx` | Topic switch overlay |
+| `frontend/src/components/ConnectionStatus.tsx` | Connection quality indicator |
+| `frontend/src/hooks/useInterviewState.ts` | WebSocket hook, state subscription |
+| `frontend/src/pages/RespondentView.tsx` | Main respondent interface page |
+| `frontend/src/pages/RespondentLanding.tsx` | Pre-interview landing page |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/prompts.py` | Add `TRANSITION_TEMPLATES` dict |
+| `src/schema.py` | Add `topic_transition_text: str | None` field |
+| `src/nodes.py` | Set `topic_transition_text` in `listen_and_evaluate_node` when topic changes |
+| `src/api/websocket.py` | Push `topic_transition_text` in respondent WebSocket snapshots |
+| `requirements.txt` | (frontend deps in package.json instead) |
+
+---
+
+## Phase 37: Researcher "Control Room"
+
+**Goal:** Build a data-rich monitoring dashboard for researchers to observe interviews in real-time, leveraging the agent's objective data-tracking capabilities.
+
+**Files:** `frontend/src/pages/ControlRoom.tsx`, `frontend/src/components/` (new)
+
+**Status: NOT STARTED**
+
+### Design Rationale
+
+The control room is the researcher's single pane of glass. It must answer three questions at a glance: (1) How is coverage progressing? (2) How much time is left? (3) Is the interview producing useful data? Every component serves one of these questions.
+
+### Core Components
+
+1. **Live Topic Coverage Map** (`frontend/src/components/TopicCoverageMap.tsx`):
+   - Dynamic grid of tiles, one per `target_topic`
+   - Each tile shows: topic name, status badge, confidence score, turn count
+   - Color coding: gray (`unaddressed`) → yellow (`partially_covered`) → green (`fully_covered`)
+   - Animated transitions on status change (CSS `transition: all 0.3s ease`)
+   - Click to expand: shows topic-level `conversation_summary` excerpt + key quotes
+   - Data source: `topic_coverage` from WebSocket state snapshot
+
+2. **Urgency & Time HUD** (`frontend/src/components/UrgencyHUD.tsx`):
+   - Circular SVG gauge: outer ring = `time_elapsed_mins / time_allocated_mins`
+   - Inner text: elapsed / allocated (e.g., "8 / 15 min")
+   - Dynamic theme:
+     - `normal` (< 60%): blue ring, calm
+     - `caution` (60-80%): amber ring, subtle pulse animation
+     - `urgent` (80-95%): orange ring, faster pulse
+     - `wrap-up` (> 95%): red ring, continuous pulse
+   - `urgency_level` from WebSocket state drives color + animation
+   - Progress bar below gauge: linear representation for quick reading
+
+3. **Completeness Score HUD** (`frontend/src/components/CompletenessScore.tsx`):
+   - "Signal Strength" bar (0-100) reflecting `completeness_score`
+   - Color gradient: red (0-30) → yellow (30-60) → green (60-100)
+   - Label: "Response Quality" with numeric percentage
+   - Updates on each turn (after evaluator runs)
+   - Tooltip: explains scoring logic ("Based on response completeness and topic confidence")
+
+4. **Streaming Transcription Feed** (`frontend/src/components/TranscriptionFeed.tsx`):
+   - Rolling vertical feed of `conversation_history`
+   - `HumanMessage` (respondent): right-aligned, gray background
+   - `AIMessage` (interviewer): left-aligned, blue accent border
+   - Auto-scroll to bottom on new message
+   - Virtualized rendering (`react-window`) for high-turn sessions (20+ turns)
+   - Timestamps on each message (computed from turn order)
+   - Data source: full `conversation_history` from WebSocket snapshots
+
+5. **Interview Controls** (`frontend/src/components/InterviewControls.tsx`):
+   - Stop button (calls `POST /api/interviews/{id}/stop`)
+   - Manual topic override: dropdown to force a specific topic
+   - View report button (opens report in new tab)
+   - Only visible when researcher has "operator" role
+
+6. **Multi-Interview Sidebar** (`frontend/src/components/InterviewList.tsx`):
+   - Lists all active + completed interviews from `GET /api/interviews`
+   - Shows: interview ID, status, turn count, time elapsed, coverage rate
+   - Click to switch control room context
+   - Real-time updates via WebSocket reconnection on list refresh
+
+### State Projection Architecture
+
+```
+InterviewState (LangGraph)
+  │
+  ▼
+state_callback (graph.py) → asyncio.Queue (server.py)
+  │
+  ▼
+StateBroadcaster (websocket.py)
+  │
+  ├─→ /ws/researcher/{id} → full state snapshot
+  │     {topic_coverage, urgency_level, time_elapsed_mins,
+  │      turn_count, current_topic, conversation_summary,
+  │      completeness_score, conversation_history, last_user_response}
+  │
+  └─→ /ws/respondent/{id} → minimal state
+        {current_topic, topic_transition_text, vad_status}
+```
+
+### Tests Needed
+
+1. **Multi-Client Sync** — Connect 3 WebSocket clients to the same interview, verify all receive identical `topic_coverage` snapshots within 100ms of each other. Use `websockets` library client.
+2. **Urgency State Rendering** — Render `UrgencyHUD` with each of the four `urgency_level` values. Assert correct CSS class (`urgency-normal`, `urgency-caution`, `urgency-urgent`, `urgency-wrap-up`) and ring color.
+3. **Stress Test** — Simulate 25 turns of WebSocket events, verify `TranscriptionFeed` renders all messages without dropped frames. Measure render time with `react-window` virtualization enabled vs. disabled.
+4. **Coverage Map Color Transitions** — Mock state with `unaddressed` → `partially_covered` → `fully_covered` progression. Assert tile color changes in correct order with CSS transition.
+
+### Documentation Updates
+
+- **README.md**: Add "Real-Time Stakeholder Monitoring" to Business Value Drivers
+- **LangGraph Architecture Guide**: Add "State Projection" section describing how `InterviewState` is mirrored to the monitoring UI via WebSocket. Include the state snapshot schema and broadcast frequency.
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `frontend/src/pages/ControlRoom.tsx` | Main control room layout, route |
+| `frontend/src/components/TopicCoverageMap.tsx` | Topic coverage grid |
+| `frontend/src/components/UrgencyHUD.tsx` | Circular time gauge + urgency indicator |
+| `frontend/src/components/CompletenessScore.tsx` | Signal strength bar |
+| `frontend/src/components/TranscriptionFeed.tsx` | Rolling conversation transcript |
+| `frontend/src/components/InterviewControls.tsx` | Stop/override/report buttons |
+| `frontend/src/components/InterviewList.tsx` | Multi-interview sidebar |
+| `frontend/src/hooks/useResearcherWS.ts` | WebSocket hook for researcher state |
+| `frontend/src/types/interview.ts` | TypeScript types for InterviewState snapshot |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/websocket.py` | Push full state snapshot to researcher WS (includes `conversation_history`, `completeness_score`) |
+| `src/api/routes.py` | Add manual topic override endpoint |
+| `frontend/package.json` | Add `react-window` for virtualized list rendering |
+
+---
+
+## Phase 38: Post-Interview Analytics Hub
+
+**Goal:** Create a centralized workspace for reviewing individual reports and cross-interview findings using the structured outputs of the agent.
+
+**Files:** `frontend/src/pages/AnalyticsHub.tsx`, `frontend/src/components/` (new)
+
+**Status: NOT STARTED**
+
+### Design Rationale
+
+The analytics hub is where researchers derive insight. It serves three workflows: (1) review a single interview's report, (2) compare multiple interviews side by side, (3) aggregate findings across a directory. The UI must make patterns visible without requiring manual reading of every report.
+
+### Core Components
+
+1. **Structured Report Viewer** (`frontend/src/components/ReportViewer.tsx`):
+   - Dual-pane layout: left = rendered Markdown report, right = raw JSON metadata
+   - Markdown rendering via `react-markdown` + `remark-gfm`
+   - Sections: Executive Summary, Topic Findings, Key Quotes, Unanswered Items, Full Transcript
+   - JSON pane: syntax-highlighted via `react-json-view` or `@uiw/react-json-view`
+   - Shows `report_metadata` (date, topics, duration, turns, confidence_level)
+   - Shows `topic_coverage` dict with status badges
+   - Toggle button to switch between side-by-side and single-pane modes
+
+2. **Aggregation Dashboard** (`frontend/src/components/AggregationDashboard.tsx`):
+   - Visual representation of `AggregatedReportSummary`:
+     - **Consensus Findings**: card list with topic name + summary text
+     - **Divergent Views**: expandable cards showing conflicting perspectives
+     - **Common Themes**: tag cloud or horizontal bar chart (topics appearing in > 50% of interviews)
+     - **Overall Sentiment**: single metric with color coding (positive/neutral/negative)
+     - **Sample Size Note**: confidence disclaimer based on N
+   - Directory selector: input path or use file picker
+   - "Run Aggregation" button: calls `POST /api/aggregate` with directory path
+   - Results appear inline; loading state during LLM call
+
+3. **Quote Repository** (`frontend/src/components/QuoteRepository.tsx`):
+   - Searchable library of all `key_quotes` from all reports
+   - Search bar: full-text search across quote text and topic findings
+   - Filter by topic, interview source, sentiment (if detectable)
+   - Each quote card shows: quote text, source interview ID, topic, date
+   - Click quote → opens source interview report with quote highlighted
+   - Export: copy to clipboard, download as `.md` or `.csv`
+
+4. **Interview Directory Browser** (`frontend/src/components/DirectoryBrowser.tsx`):
+   - File picker for selecting interview report directories
+   - Shows: directory path, interview count, date range, average duration
+   - Per-interview row: ID, date, turns, duration, coverage rate, confidence
+   - Click row → opens Report Viewer for that interview
+
+5. **Cross-Interview Comparison** (`frontend/src/components/ComparisonView.tsx`):
+   - Side-by-side topic coverage comparison across selected interviews
+   - Heatmap-style grid: rows = topics, columns = interviews, cells = coverage status color
+   - Quick identification of consensus vs. divergent topics
+   - "Select up to 5 interviews" for comparison
+
+### Data Flow
+
+```
+Directory Browser → GET /api/reports (list all reports)
+  → For each report: GET /api/reports/{id} (fetch md + json)
+  → Quote Repository: extract key_quotes from all reports
+  → Aggregation Dashboard: POST /api/aggregate → AggregatedReportSummary
+  → Comparison View: merge topic_coverage from selected reports
+```
+
+### Tests Needed
+
+1. **Report Parsing** — Render all Markdown sections from a sample `ReportSummary` (executive summary, topic findings, key quotes, unanswered questions, full transcript). Assert no formatting loss: headers, lists, bold/italic, blockquotes. Use `react-markdown` render test.
+2. **Aggregation Integrity** — Test the "Consensus Findings" visualization with data from 5 distinct interview JSON files (pre-seed mock data). Assert that topics with ≥ 60% coverage rate appear in consensus, and topics with conflicting statuses appear in divergent views.
+3. **JSON-to-UI Mapping** — Confirm all metadata fields from `_write_json_report()` are correctly displayed: `report_metadata.date`, `report_metadata.topics`, `report_metadata.duration_mins`, `report_metadata.turn_count`, `report_metadata.confidence_level`, `topic_coverage`, `conversation_summary`, `executive_summary`, `topic_findings`, `key_quotes`, `unanswered_questions`, `confidence_level`.
+4. **Quote Search** — Search for a known quote text in a repository of 10 quotes. Assert the matching quote appears and non-matching quotes are hidden. Test case-insensitive and partial match.
+
+### Documentation Updates
+
+- **README.md**: Update Output section to include "Web-Based Analytics Hub"
+- **LangGraph Architecture Guide**: Update the **Multi-interview aggregation** section to include details on the JSON-first parsing logic used by the frontend. Document the aggregation API endpoint and response schema.
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `frontend/src/pages/AnalyticsHub.tsx` | Main analytics hub route |
+| `frontend/src/components/ReportViewer.tsx` | Dual-pane markdown + JSON report viewer |
+| `frontend/src/components/AggregationDashboard.tsx` | Cross-interview consensus/divergence visualization |
+| `frontend/src/components/QuoteRepository.tsx` | Searchable key quotes library |
+| `frontend/src/components/DirectoryBrowser.tsx` | Interview directory file picker |
+| `frontend/src/components/ComparisonView.tsx` | Side-by-side topic coverage heatmap |
+| `frontend/src/hooks/useReports.ts` | Report fetching and caching hook |
+| `frontend/src/hooks/useAggregation.ts` | Aggregation API hook |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/routes.py` | Add `GET /api/reports` list endpoint, `GET /api/aggregate/{id}` |
+| `frontend/package.json` | Add `react-markdown`, `remark-gfm`, `@uiw/react-json-view` |
+| `src/aggregator.py` | (Optional) Add JSON-first report listing endpoint support |
+
+---
+
+## Frontend Tech Stack
+
+| Layer | Technology | Reason |
+|---|---|---|
+| **Framework** | React 19 + TypeScript | Type safety for complex state shapes, large ecosystem |
+| **Build** | Vite 6 | Fast HMR, built-in TypeScript, easy proxy to FastAPI |
+| **Routing** | React Router v7 | Standard SPA routing, nested routes for dashboard |
+| **Voice** | `@livekit/components-react` | Official LiveKit React components, handles audio pipeline |
+| **WebSocket** | Native `WebSocket` API (via custom hooks) | No extra dependency; FastAPI `WebSocket` is compatible |
+| **State** | React `useReducer` + Context | Lightweight; WebSocket drives updates, no Redux needed |
+| **Markdown** | `react-markdown` + `remark-gfm` | Render LLM-generated Markdown reports |
+| **JSON Viewer** | `@uiw/react-json-view` | Syntax-highlighted JSON display |
+| **Charts** | `recharts` (optional) | For aggregation dashboard bar charts / tag clouds |
+| **Styling** | CSS modules + custom properties | No heavy UI library; full control over dashboard aesthetics |
+| **Testing** | `@testing-library/react` + `vitest` | Standard React testing, fast |
+
+---
+
+## File Structure (Frontend)
+
+```
+frontend/
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── index.html
+├── src/
+│   ├── main.tsx                    # App entry
+│   ├── App.tsx                     # Routes: /respondent, /researcher, /analytics
+│   ├── types/
+│   │   ├── interview.ts            # TypeScript types for InterviewState snapshot
+│   │   └── report.ts               # ReportSummary, AggregatedReportSummary types
+│   ├── hooks/
+│   │   ├── useInterviewState.ts    # Respondent WebSocket hook
+│   │   ├── useResearcherWS.ts      # Researcher WebSocket hook
+│   │   ├── useReports.ts           # Report fetching
+│   │   └── useAggregation.ts       # Aggregation API
+│   ├── pages/
+│   │   ├── RespondentLanding.tsx   # Pre-interview screen
+│   │   ├── RespondentView.tsx      # Focus mode interface
+│   │   ├── ControlRoom.tsx         # Researcher monitoring dashboard
+│   │   ├── AnalyticsHub.tsx        # Post-interview analytics
+│   │   └── ReportDetail.tsx        # Single report viewer
+│   └── components/
+│       ├── MicPulse.tsx            # Pulsing mic indicator
+│       ├── LiveKitVoice.tsx        # LiveKit audio pipeline
+│       ├── CoverageDigest.tsx      # Conversation summary panel
+│       ├── TopicTransition.tsx     # Topic switch overlay
+│       ├── ConnectionStatus.tsx    # Connection quality bar
+│       ├── TopicCoverageMap.tsx    # Coverage grid
+│       ├── UrgencyHUD.tsx          # Time gauge
+│       ├── CompletenessScore.tsx   # Signal strength bar
+│       ├── TranscriptionFeed.tsx   # Rolling transcript
+│       ├── InterviewControls.tsx   # Stop/override buttons
+│       ├── InterviewList.tsx       # Multi-interview sidebar
+│       ├── ReportViewer.tsx        # Dual-pane report reader
+│       ├── AggregationDashboard.tsx # Cross-interview analysis
+│       ├── QuoteRepository.tsx     # Searchable quotes
+│       ├── DirectoryBrowser.tsx    # File picker
+│       └── ComparisonView.tsx      # Coverage heatmap
+```
