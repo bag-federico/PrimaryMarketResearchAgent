@@ -42,13 +42,12 @@ class VADConfig:
     noise_margin: float = 2.0
     """Legacy: speech detection threshold = noise_floor × noise_margin.
     Deprecated — speech_threshold is used instead. Kept for backward compat."""
-    speech_threshold: float = 0.03
+    speech_threshold: float = 0.01
     """Fixed absolute speech detection threshold (RMS).
-    Normal speech RMS is ~0.05-0.3, room noise is typically < 0.01-0.03.
-    0.03 reliably catches speech while staying above typical ambient noise floors.
-    Increase to 0.05+ in noisy environments; decrease to 0.02 for quiet rooms
-    with very soft speakers."""
-    silence_timeout: float = 10.0
+    Normal speech RMS is ~0.05-0.3, room noise is typically < 0.01.
+    0.01 reliably catches speech while staying above typical ambient noise floors.
+    Increase in noisy environments; decrease for very soft speakers."""
+    silence_timeout: float = 3.0
     """Seconds of silence before recording stops."""
     max_recording_secs: float = 60.0
     """Maximum recording duration in seconds."""
@@ -77,8 +76,8 @@ class VADConfig:
 
 _ENV_MAP: dict[str, tuple[str, str]] = {
     "noise_margin": ("VOICE_NOISE_MARGIN", "2.0"),
-    "speech_threshold": ("VOICE_SPEECH_THRESHOLD", "0.03"),
-    "silence_timeout": ("VOICE_SILENCE_TIMEOUT", "10.0"),
+    "speech_threshold": ("VOICE_SPEECH_THRESHOLD", "0.01"),
+    "silence_timeout": ("VOICE_SILENCE_TIMEOUT", "3.0"),
     "max_recording_secs": ("VOICE_MAX_RECORDING_SECS", "60"),
     "pre_roll": ("VOICE_VAD_PRE_ROLL", "0.5"),
     "post_roll": ("VOICE_VAD_POST_ROLL", "0.5"),

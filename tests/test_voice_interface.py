@@ -15,11 +15,11 @@ class TestVADConfig(unittest.TestCase):
 
     def test_default_silence_timeout(self):
         cfg = VADConfig()
-        self.assertEqual(cfg.silence_timeout, 10.0)
+        self.assertEqual(cfg.silence_timeout, 3.0)
 
     def test_default_speech_threshold(self):
         cfg = VADConfig()
-        self.assertEqual(cfg.speech_threshold, 0.03)
+        self.assertEqual(cfg.speech_threshold, 0.01)
 
     def test_default_noise_margin(self):
         cfg = VADConfig()
@@ -56,7 +56,7 @@ class TestLoadVadConfig(unittest.TestCase):
 
     def test_defaults(self):
         cfg = load_vad_config()
-        self.assertEqual(cfg.silence_timeout, 10.0)
+        self.assertEqual(cfg.silence_timeout, 3.0)
         self.assertEqual(cfg.noise_margin, 2.0)
         self.assertEqual(cfg.max_recording_secs, 60.0)
 

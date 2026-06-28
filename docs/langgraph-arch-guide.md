@@ -261,8 +261,8 @@ All VAD parameters are consolidated into a single dataclass loaded from environm
 
 | Parameter | Default | Env Var | Description |
 |---|---|---|---|
-| `speech_threshold` | 0.03 | `VOICE_SPEECH_THRESHOLD` | Fixed absolute speech detection threshold (RMS). Normal speech RMS ~0.05-0.3. Room noise typically < 0.01-0.03. |
-| `silence_timeout` | 10.0 | `VOICE_SILENCE_TIMEOUT` | Seconds of silence before recording stops. |
+| `speech_threshold` | 0.01 | `VOICE_SPEECH_THRESHOLD` | Fixed absolute speech detection threshold (RMS). Normal speech RMS ~0.05-0.3. Room noise typically < 0.01. |
+| `silence_timeout` | 3.0 | `VOICE_SILENCE_TIMEOUT` | Seconds of silence before recording stops. |
 | `max_recording_secs` | 60.0 | `VOICE_MAX_RECORDING_SECS` | Maximum recording duration. |
 | `pre_roll` | 0.5 | `VOICE_VAD_PRE_ROLL` | Seconds buffered before speech starts. |
 | `post_roll` | 0.5 | `VOICE_VAD_POST_ROLL` | Seconds buffered after silence. |
