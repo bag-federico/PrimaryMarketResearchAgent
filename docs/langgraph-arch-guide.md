@@ -18,18 +18,20 @@ This is a **spoken-market-research interview agent** built on LangGraph's `State
 │        │           │  (TTS + STT + LLM)  │                         │
 │        │           └─────────────────────┘                         │
 │        │                        │                                   │
-│        │                  always back                             │
+│        │                  always back                               │
 │        └────────────────────────┘                                   │
 │                                                                     │
-│   route_graph() routes to:                                          │
-│     "listen_and_evaluate" — continue loop                           │
-│     "force_topic_switch" — reset probe counter, pick new topic      │
-│     "generate_closing" — spoken goodbye                             │
-│     "generate_report" — write .md file                              │
+│   route_graph() returns one of:                                     │
+│     "listen_and_evaluate" → listen_and_evaluate node                │
+│     "force_topic_switch"  → force_topic_switch node                 │
+│     "generate_report"     → mapped by edge table to generate_closing│
 │                                                                     │
-│   listen_and_evaluate → always → "interviewer"                      │
+│   NOTE: route_graph() never returns "generate_closing" directly.    │
+│   The conditional_edges map {"generate_report": "generate_closing"} │
+│   so all termination paths pass through the closing node first.     │
+│                                                                     │
 │   force_topic_switch → always → "interviewer"                       │
-│   generate_closing → always → "generate_report" → END               │
+│   generate_closing   → always → "generate_report" → END             │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -57,6 +59,7 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
 | `report_path` | `str \| None` | Output path for the .md report |
 | `response_duration_secs` | `float \| None` | Duration of last audio response |
 | `last_response_incomplete` | `bool` | Whether last response was truncated |
+| `completeness_score` | `float` | Response completeness (0–100). Drives graded probing intensity (Phase 31). |
 | `interview_start_time` | `float` | Monotonic timestamp when interview started |
 | `llm_error_count` | `Annotated[int, ...]` | Number of LLM call failures |
 | `structured_output_failures` | `Annotated[list[str], ...]` | Nodes that fell back from structured output to JSON |
@@ -77,12 +80,15 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
 |---|---|---|
 | `conversation_history` | `add_messages` | LangGraph built-in — appends messages, handles updates/deletes |
 | `topic_coverage` | `_merge_topic_coverage` | Custom — upgrades status, never downgrades |
-| `time_elapsed_mins` | `lambda a, b: b if b is not None else a` | Additive — node value replaces |
-| `turn_count` | `lambda a, b: b if b is not None else a` | Additive |
-| `llm_error_count` | `lambda a, b: b if b is not None else a` | Additive |
+| `time_elapsed_mins` | `lambda a, b: b if b is not None else a` | Node value replaces |
+| `turn_count` | `lambda a, b: b if b is not None else a` | Node value replaces |
+| `llm_error_count` | `lambda a, b: b if b is not None else a` | Node value replaces |
 | `structured_output_failures` | `lambda a, b: (a or []) + (b or [])` | List append |
 | `topic_turn_counts` | `lambda a, b: {**a, **(b or {})}` | Dict merge |
 | `topic_confidence` | `lambda a, b: {**a, **(b or {})}` | Dict merge |
+| `completeness_score` | _(none — plain overwrite)_ | Node value replaces |
+| `previous_topic` | _(none — plain overwrite)_ | Node value replaces |
+| `topic_transition_text` | _(none — plain overwrite)_ | Node value replaces |
 
 ---
 
@@ -94,7 +100,7 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
 
 **Flow**:
 1. Checks if `next_step == "end"` — if so, returns state unchanged (router terminates).
-2. Builds an LLM instance (`ChatOpenAI` pointing to LM Studio/Ollama) with **node-specific temperature** (interviewer: 0.7).
+2. Builds an LLM instance (`ChatOpenAI` pointing to LM Studio) with **node-specific temperature** (interviewer: 0.7).
 3. Determines if this is the opening turn (`turn_count == 0`) and uses `OPENING_PROMPT`, otherwise `INTERVIEWER_SYSTEM_PROMPT`.
 4. Injects current state context:
    - Topic coverage status (formatted as list)
@@ -103,9 +109,10 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
    - Probing directive (if evaluator flagged a shallow answer)
    - Topics to explore and template-based topic details (sub-questions, descriptions)
 5. Builds structured conversation context via `_build_history_context()`: keeps full history in state (for reports), but only injects the last N turns (default: 6, configurable via `CONTEXT_WINDOW_TURNS` env var) into the prompt. Older context is summarized into a "Previously Covered Topics" digest stored in `conversation_summary`.
-6. Calls LLM with structured output (`InterviewerOutput` Pydantic model).
-7. Falls back to JSON parsing if structured output fails, then to a generic follow-up if both fail.
-8. Updates state: appends AI message to history, sets `next_step`, updates `current_topic` via strategic selection.
+6. Checks `_topic_override` dict for a researcher-issued override; applies and clears it if present (Phase 37).
+7. Calls LLM with structured output (`InterviewerOutput` Pydantic model).
+8. Falls back to JSON parsing if structured output fails, then to a generic follow-up if both fail.
+9. Updates state: appends AI message to history, sets `next_step`, updates `current_topic` via strategic selection.
 
 **Structured output model** (`InterviewerOutput`):
 ```python
@@ -136,13 +143,18 @@ focus_topic: str | None  # Which topic this targets
 4. **Stop check**: Another interruption check during recording.
 5. **Quit handling**: If user says "quit"/"exit"/"q", routes to report.
 6. **Evaluate**: Hidden LLM call with `EvaluatorOutput` schema to assess topic coverage from the response. Includes response duration as a signal for completeness detection.
-7. **Apply coverage**: Upgrades topic status (never downgrades). Skips coverage updates if response was incomplete. Fallback chain when LLM returns no updates: semantic matching (`_semantic_match_coverage` with `sentence-transformers/all-MiniLM-L6-v2`, configurable threshold via `SEMANTIC_MATCH_THRESHOLD`) → keyword matching (graceful degradation if `sentence-transformers` not installed).
+7. **Apply coverage**: Upgrades topic status (never downgrades). Skips coverage updates if response was incomplete. `response_complete` is overridden by `completeness_score`: if `completeness_score < 30` the response is treated as incomplete regardless of LLM flag; if `completeness_score >= 30` it is treated as complete (Phase 31). Fallback chain when LLM returns no updates: semantic matching (`_semantic_match_coverage` with `sentence-transformers/all-MiniLM-L6-v2`, configurable threshold via `SEMANTIC_MATCH_THRESHOLD`) → keyword matching (graceful degradation if `sentence-transformers` not installed).
 8. **Update time/turns**: Computes actual elapsed time from `time.monotonic()` start timestamp (not fixed increments). Increments turn count and per-topic turn counts.
 9. **Determine next topic**: Uses evaluator's recommendation or `_strategic_topic_selection()`.
 10. **Track probing**: Increments `consecutive_probes` when probing is needed; resets when topic changes.
-11. **Smooth confidence merge**: Averages old and new confidence scores per topic.
-12. **Periodic summarization** (Phase 24): When conversation history exceeds `2 * CONTEXT_WINDOW_TURNS` messages, calls `_periodic_summarization()` to condense the oldest chunk into a topic-level summary stored in `conversation_summary`. Uses report temperature (0.3). Non-critical — interview continues even if summarization fails.
-13. **Always routes back** to `interviewer_node`.
+11. **Graded probing instruction** (Phase 31): `probing_instruction` is set based on `completeness_score` tier, not just a binary probing flag:
+    - `< 30`: Direct probe — "Response was very thin. Probe directly: 'Could you elaborate on that?'"
+    - `30–60`: Gentle probe — "Response was partial (score N/100). Gentle probe: 'Can you tell me more?'"
+    - `60–81`: Optional probe — "Response was adequate (score N/100). Optional probe if time permits."
+    - `≥ 81`: No probing instruction set — move on.
+12. **Confidence merge** (Phase 21): Averages old and new confidence scores per topic with equal 50/50 weighting: `0.5 * old + 0.5 * new`.
+13. **Periodic summarization** (Phase 24): When conversation history exceeds `2 * CONTEXT_WINDOW_TURNS` messages, calls `_periodic_summarization()` to condense the oldest chunk into a topic-level summary stored in `conversation_summary`. Uses report temperature (0.3). Non-critical — interview continues even if summarization fails.
+14. **Always routes back** to `interviewer_node`.
 
 **Structured output model** (`EvaluatorOutput`):
 ```python
@@ -151,8 +163,9 @@ topic_confidence: dict[str, float]                # Per-topic confidence (0-100)
 next_recommended_topic: str | None                # Next topic to explore
 probing_needed: bool                              # Shallow answer detected
 probing_hint: str | None                          # What aspect to probe
-response_complete: bool                           # Was the response coherent?
-incompleteness_reason: str | None                 # "too_short", "truncated_mid_sentence", "no_audio_captured"
+completeness_score: float                         # 0-100; < 30 = very thin, 31-60 = partial, 61-80 = adequate, 81-100 = substantive
+response_complete: bool                           # Overridden by completeness_score >= 30 (Phase 31)
+incompleteness_reason: str | None                 # "too_short", "truncated_mid_sentence", "no_audio_captured", or None
 ```
 
 ### 3.3 `force_topic_switch_node` (Probe limit recovery)
@@ -222,28 +235,42 @@ to_dict()                         # Serializes to plain dict (Phase 26)
 
 ## 4. Routing Logic (`route_graph`)
 
-The conditional edge after `interviewer_node` decides the next step:
+The conditional edge after `interviewer_node` decides the next step. The function returns string keys; `build_interview_graph()` maps `"generate_report"` → `generate_closing` node so all termination paths pass through the spoken goodbye before the report is written.
 
 ```
 route_graph(state):
-  1. If _stop_requested (interruption)      → "generate_report"
-  2. If interviewer said route="end"         → "generate_report" (min turns guard)
-  3. If time_elapsed >= time_allocated       → "generate_report"
-  4. If turn_count >= max_turns              → "generate_report"
-  5. If consecutive_probes >= MAX_PROBES     → "force_topic_switch"
-  6. If minimum coverage met (3/4 topics)    → "generate_report"
-  7. If all topics fully_covered (min turns) → "generate_report"
-  8. Otherwise                              → "listen_and_evaluate"
+  1. If _stop_requested (interruption)                           → "generate_report"
+  2. If interviewer said route="end" AND turn_count >= MIN_TURNS → "generate_report"
+  3. If time_elapsed >= time_allocated                           → "generate_report"
+  4. If turn_count >= max_turns                                  → "generate_report"
+  5. If consecutive_probes >= MAX_PROBES                         → "force_topic_switch"
+  6. If minimum coverage met (3/4 topics) AND turn_count >= MIN  → "generate_report"
+  7. If all topics fully_covered (+ per-topic min_turns if template) → "generate_report"
+  8. Otherwise                                                   → "listen_and_evaluate"
 ```
 
+**Edge mapping in `build_interview_graph()`**:
+```python
+builder.add_conditional_edges(
+    "interviewer",
+    route_graph,
+    {
+        "listen_and_evaluate": "listen_and_evaluate",
+        "force_topic_switch":  "force_topic_switch",
+        "generate_report":     "generate_closing",   # ← route "generate_report" goes to closing first
+    },
+)
+```
+This means `route_graph` never needs to return `"generate_closing"` explicitly; returning `"generate_report"` is the single termination signal, and the edge table guarantees the closing node always runs.
+
 **Termination guards**:
-- `MIN_TURNS_BEFORE_END` (default: 3): Interviewer cannot end before 3 completed turns. Prevents brief responses from shortcutting the interview.
-- `max_turns` (default: 20): Hard limit prevents infinite loops.
+- `MIN_TURNS_BEFORE_END` (default: 3): Interviewer cannot end before 3 completed turns. Prevents brief responses from shortcutting the interview. If `route="end"` with fewer turns, the router falls through to the next condition and continues the interview.
+- `max_turns` (default: 20 for CLI, 100 for LiveKit web): Hard limit prevents infinite loops.
 - `MAX_CONSECUTIVE_PROBES` (default: 5): When hit, forces topic switch instead of ending.
 - `_has_minimum_coverage()`: Ends gracefully when 3/4 of topics have been addressed (ceiling division). Prevents ending with most topics untouched.
 - `_is_all_covered()`: With templates, checks per-topic `min_turns` AND `fully_covered` status. Without templates, uses global `MIN_TURNS_BEFORE_END`.
 
-**Graceful termination chain**: The interview can end via multiple paths (time, turns, coverage, probe limit), but all pass through `generate_closing` → `generate_report`, ensuring the user always hears a goodbye.
+**Graceful termination chain**: All termination paths return `"generate_report"` from `route_graph`, which the conditional edge resolves to `generate_closing`. The graph always routes `generate_closing → generate_report → END`.
 
 ---
 
@@ -306,12 +333,20 @@ One template supports voice-first interview termination (Phase 25):
 |---|---|---|
 | `CONFIRMATION_PROMPT` | `AIVoiceInterface._handle_voice_stop_confirmation()`, `LiveKitVoiceInterface._handle_voice_stop_confirmation()` | Plays "Are you sure you want to end the interview? Say 'yes' to confirm or 'continue' to keep going." |
 
+One set of templates supports topic transitions (Phase 36):
+
+| Prompt | Used By | Purpose |
+|---|---|---|
+| `TRANSITION_TEMPLATES` | `listen_and_evaluate_node` | Pool of natural-language transition phrases; one is randomly selected when topic changes and stored in `topic_transition_text` |
+| `TRANSITION_HINT_TEMPLATE` | `_build_transition_hint()` | Prompt injection that encourages the interviewer to bridge from previous to current topic |
+
 ### Prompt injection points in `INTERVIEWER_SYSTEM_PROMPT`:
 - **Urgency instructions** (appended dynamically based on time elapsed)
 - **Incomplete response note** (repeat question if last response was cut off)
 - **Probe directive** (specific guidance when evaluator flags shallow answer)
 - **Topics to explore** (uncovered/partially covered topics with status)
 - **Topic details** (from template: description + suggested sub-questions)
+- **Transition hint** (when `previous_topic` differs from `current_topic` and urgency is not urgent/wrap-up)
 
 ### Evaluator completeness criteria:
 - Flags truncated when: ends mid-sentence without terminal punctuation AND grammatically incomplete, ends with ellipsis, or duration < 1s
@@ -331,7 +366,17 @@ One template supports voice-first interview termination (Phase 25):
 | Evaluator | 0.1 | `EVALUATOR_TEMPERATURE` |
 | Report | 0.3 | `REPORT_TEMPERATURE` |
 
+The LLM backend is configured via:
+
+| Env Var | Default | Purpose |
+|---|---|---|
+| `LM_STUDIO_URL` | `http://127.0.0.1:1234/v1` | OpenAI-compatible endpoint (LM Studio or Ollama) |
+| `LM_STUDIO_MODEL` | `qwen3.6-35b-a3b-mlx` | Model identifier passed to ChatOpenAI |
+| `LM_STUDIO_API_KEY` | `not-needed` | API key (LM Studio ignores it; required by the SDK) |
+
 LLM calls use `_retry_invoke()` (sync) or `_retry_invoke_async()` (async) with configurable retries (default: 3) and exponential backoff (default: 1.5x). Both helpers retry on `TimeoutError`, `ConnectionError`, `OSError`, and rate-limit errors (429 responses). Non-retryable exceptions (output parsing errors, auth failures) break immediately. Async nodes (`interviewer_node`, `listen_and_evaluate_node`, `_periodic_summarization`) use `_retry_invoke_async()` with `await asyncio.sleep()` to keep the event loop responsive. Sync nodes (`generate_report_node`) use `_retry_invoke()` with blocking `time.sleep()`.
+
+`_retry_invoke_async()` uses `asyncio.to_thread(llm.invoke, messages)` because `ChatOpenAI.invoke()` is synchronous — running it directly would block the event loop during voice I/O.
 
 ### 7.2 CLI Flags
 
@@ -388,6 +433,22 @@ topics:
 
 Loaded via `--template <path>`. Backward compatible: flat topic lists are wrapped as default templates.
 
+### 7.6 Topic Override Mechanism (Phase 37)
+
+Researcher-issued topic overrides bypass the strategic topic selection in `interviewer_node`. The mechanism uses a module-level dict in `nodes.py`:
+
+```python
+_topic_override: dict[str, str] = {}  # interview_id → topic name
+```
+
+**Flow**:
+1. Researcher calls `POST /api/interviews/{id}/override-topic {"topic": "pricing"}` from the Control Room.
+2. The route handler sets `_topic_override["__current__"] = topic`.
+3. On the next call to `interviewer_node`, before falling through to `_strategic_topic_selection()`, the node calls `_topic_override.pop("__current__", None)` — consuming and clearing the override in a single atomic operation.
+4. If a non-None value is found, it becomes `recommended_topic` and is logged.
+
+The override is cleared after one turn regardless of whether the interviewer honored it, preventing stale overrides from persisting across multiple turns.
+
 ---
 
 ## 8. Web Backend & Transport Layer (Phase 35a)
@@ -431,8 +492,12 @@ The web backend provides a FastAPI-based HTTP + WebSocket server that serves as 
 | App Factory | `src/api/__init__.py` | `create_api_app()` — FastAPI app with CORS, static files, router mounting |
 | Server | `src/api/server.py` | ASGI setup, health check, frontend serving, uvicorn entry point |
 | REST Routes | `src/api/routes.py` | `/api/health`, `/api/interviews`, `/api/reports`, `/api/aggregate` |
-| WebSocket | `src/api/websocket.py` | `/ws/researcher/{id}` (full state), `/ws/respondent/{id}` (lightweight), `StateBroadcaster` |
+| WebSocket | `src/api/websocket.py` | `/ws/researcher/{id}` and `/ws/respondent/{id}` endpoints, `StateBroadcaster` |
+| Researcher WS | `src/api/researcher_ws.py` | Researcher-specific WebSocket message handling |
+| Interview WS | `src/api/interview_ws.py` | Interview-scoped WebSocket utilities |
 | Auth | `src/api/auth.py` | JWT tokens, API key mode, dev credentials, ASGI middleware |
+| LiveKit Agent | `src/api/livekit_agent.py` | WebRTC agent: VAD, STT, TTS, LangGraph pipeline (see Section 9) |
+| LiveKit Endpoint | `src/api/livekit_endpoint.py` | JWT token generation for respondent and agent room access |
 
 ### REST Endpoints
 
@@ -443,13 +508,21 @@ The web backend provides a FastAPI-based HTTP + WebSocket server that serves as 
 | GET | `/api/interviews/{id}` | Get interview state |
 | POST | `/api/interviews` | Start new interview — body: `{"topics": [...], "time_allocated_mins": 10}` |
 | POST | `/api/interviews/{id}/stop` | Stop running interview |
+| POST | `/api/interviews/livekit` | Start LiveKit-mode interview — launches `LiveKitInterviewAgent` |
+| POST | `/api/interviews/livekit/{id}/stop` | Stop LiveKit interview — instant, returns `report_path` |
 | GET | `/api/reports` | List generated reports |
 | GET | `/api/reports/{id}` | Get report (md + json) |
 | POST | `/api/aggregate` | Trigger aggregation — query: `?directory=reports` |
 
 ### WebSocket State Broadcasting
 
-The `StateBroadcaster` class receives state updates via the `state_callback` parameter in `run_interview_async()`. When set, `run_interview_async()` uses `astream()` instead of `ainvoke()` to iterate through each node and invoke the callback after each state change. The callback serializes the state to a lightweight snapshot and pushes it to connected WebSocket clients.
+The `StateBroadcaster` class in `src/api/websocket.py` exposes two broadcast methods:
+
+**`broadcast_state(interview_id, state)`** — Serializes `InterviewState` to a full snapshot and sends `{"type": "state", "data": {...}}` to all researcher clients. Called after each LangGraph node via `astream()` when a `state_callback` is set.
+
+**`broadcast_agent_status(interview_id, status)`** — Sends a lightweight `{"type": "agent_status", "status": "thinking|speaking|listening"}` message. This is a separate channel from the full state snapshot; the frontend `useResearcherWS` hook updates `agentStatus` only from this message type, not from embedded fields in state messages. Called at each TTS/STT transition in `livekit_agent.py`.
+
+A single global `broadcaster` instance is shared by `livekit_agent.py` and the WebSocket route handlers.
 
 ### State Snapshot Format
 
@@ -462,7 +535,6 @@ The `StateBroadcaster` class receives state updates via the `state_callback` par
   "turn_count": 3,
   "current_topic": "pricing",
   "conversation_summary": "...",
-  "conversation_history": [{"type": "HumanMessage", "content": "..."}, ...],
   "completeness_score": 85.0,
   "last_user_response": "...",
   "last_interviewer_utterance": "...",
@@ -470,11 +542,24 @@ The `StateBroadcaster` class receives state updates via the `state_callback` par
   "topic_transition_text": "Let me move on to a different topic — pricing.",
   "topic_confidence": {"pricing": 82.5, ...},
   "topic_turn_counts": {"pricing": 3, ...},
+  "conversation_history": [{"type": "HumanMessage", "content": "..."}, ...],
   "timestamp": 1234567890.0
 }
 ```
 
-The researcher WebSocket (`/ws/researcher/{id}`) pushes full snapshots including the last 50 conversation history messages, topic confidence scores, and per-topic turn counts — enabling the Control Room dashboard's live transcription feed and coverage map.
+The researcher WebSocket sends full snapshots including the last 50 conversation history messages (content truncated at 500 chars each), topic confidence scores, and per-topic turn counts — enabling the Control Room dashboard's live transcription feed and coverage map.
+
+### WebSocket Message Types
+
+| `type` field | Direction | Payload | Purpose |
+|---|---|---|---|
+| `"initial"` | Server → client | `{"interview_id": "...", "timestamp": ...}` | Sent immediately on researcher WS connect |
+| `"connected"` | Server → client | `{"session_id": "...", "timestamp": ...}` | Sent immediately on respondent WS connect |
+| `"state"` | Server → researcher | Full snapshot (see above) | After each LangGraph node execution |
+| `"agent_status"` | Server → researcher/respondent | `{"status": "thinking\|speaking\|listening"}` | At each TTS/STT phase transition |
+| `"ping"` | Server → client | `{}` | Keepalive every 20 seconds |
+
+**Ping implementation note**: The researcher WS sends pings via a separate `asyncio.create_task(_ping())` rather than wrapping `ws.receive()` in `asyncio.wait_for()`. This avoids a Python 3.12+ bug where `asyncio.timeout()` internals inject `CancelledError` into `ws.receive()`, corrupting Starlette's WebSocket state machine.
 
 ### Authentication
 
@@ -498,18 +583,21 @@ python -m src.main --topics A,B,C --time 15
 ### Interview Lifecycle via API
 
 ```
-POST /api/interviews {"topics": [...], "time": 15}
-  → Launches run_interview_async() as asyncio.Task
+POST /api/interviews/livekit {"topics": [...], "time_mins": 60}
+  → Launches LiveKitInterviewAgent as asyncio.Task
   → Returns {"interview_id": "abc123", "status": "running"}
 
 WebSocket /ws/researcher/abc123
-  → Receives state snapshots after each graph step
+  → Receives {"type": "state", "data": {...}} after each graph step
+  → Receives {"type": "agent_status", "status": "..."} at phase transitions
 
-POST /api/interviews/abc123/stop
-  → Calls stop_interview() → triggers generate_closing → generate_report
+POST /api/interviews/livekit/abc123/stop
+  → Calls stop_gracefully() → sentinel in utterance queue → instant return
+  → Returns {"status": "stopped", "report_path": "interview_report_....md"}
 
 POST /api/interviews/abc123/override-topic {"topic": "pricing"}
-  → Sets `_topic_override["__current__"]` → interviewer picks overridden topic next turn
+  → Sets _topic_override["__current__"] in nodes.py
+  → Consumed on next interviewer_node call
 
 GET /api/reports/abc123
   → Returns generated .md and .json reports
@@ -522,20 +610,20 @@ The respondent interface is a React single-page application served by Vite (`fro
 ```
 Respondent Browser (React SPA)
   ├── HTTP: GET /interview/:id  → RespondentView page
-  ├── WebSocket: /ws/respondent/{id} → receives state snapshots
+  ├── WebSocket: /ws/respondent/{id} → receives agent_status messages
   ├── LiveKit: room "respondent-{id}" → audio capture/playback
   └── Components:
-      ├── MicPulse — SVG pulsing mic (idle/listening/speaking)
-      ├── TopicTransition — fade overlay on topic switch
-      ├── CoverageDigest — collapsible side panel with topic progress
+      ├── SpeechOrb — 4-state animated orb driven by agent_status messages
+      ├── TopicTransition — fade overlay on topic switch (from topic_transition_text)
+      ├── CoverageDigest — slide-in side panel with topic status tiles; auto-collapses after 10s
       └── ConnectionStatus — top-bar connection quality indicator
 ```
 
 **Respondent WebSocket flow:**
 1. Page loads → `RespondentView` mounts → `useInterviewState` hook opens WebSocket to `/ws/respondent/{id}`
 2. Server sends initial `{"type": "connected"}` message
-3. After each graph step, `StateBroadcaster.broadcast_respondent()` pushes lightweight snapshots (same format as researcher snapshots, including `topic_transition_text`)
-4. `MicPulse` updates based on `last_interviewer_utterance` / `last_user_response` signals
+3. `livekit_agent.py` pushes `{"type": "agent_status"}` at each TTS/STT phase transition
+4. `SpeechOrb` state is driven entirely by `agent_status` messages — never by LiveKit track presence (the agent's track is always published, even in silence)
 5. `TopicTransition` shows a full-screen overlay when `topic_transition_text` changes and `current_topic` differs from `previous_topic`
 6. Interview ends → show thank you screen
 
@@ -546,23 +634,105 @@ The Control Room is a React page (`/researcher/:interviewId`) that gives researc
 ```
 Researcher Browser (React SPA)
   ├── HTTP: GET /researcher/:interviewId → ControlRoom page
-  ├── WebSocket: /ws/researcher/{id} → receives full state snapshots
+  ├── WebSocket: /ws/researcher/{id} → receives state + agent_status messages
   ├── Components:
   │   ├── TopicCoverageMap — grid of topic tiles with status/confidence
-  │   ├── UrgencyHUD — circular SVG time gauge with urgency coloring
-  │   ├── CompletenessScore — animated signal strength bar (0-100)
-  │   ├── TranscriptionFeed — rolling conversation transcript
-  │   ├── InterviewControls — stop/override/report buttons
+  │   ├── UrgencyHUD — ring + bar timer; color and pulse escalate through 4 urgency levels
+  │   ├── CompletenessScore — animated SVG gauge (0-100); green ≥60, amber 30-59, red <30
+  │   ├── TranscriptionFeed — rolling conversation transcript (last 50 messages)
+  │   ├── CoverageDigest — slide-in panel with topic tiles and conversation summary
+  │   ├── InterviewControls — stop/override topic buttons
   │   └── InterviewList — multi-interview sidebar with auto-refresh
-  └── Hook: useResearcherWS — WebSocket connection with auto-reconnect
+  └── Hook: useResearcherWS — WebSocket with auto-reconnect; handles both "state" and "agent_status" message types
 ```
 
 **Control Room state flow:**
 1. Page loads → `useResearcherWS` opens WebSocket to `/ws/researcher/{id}`
-2. Server sends `{"type": "initial"}` then full snapshots after each graph step
-3. `TopicCoverageMap` renders one tile per topic with color-coded status badges
-4. `UrgencyHUD` updates circular gauge based on `time_elapsed_mins / time_allocated_mins`
-5. `TranscriptionFeed` renders last 50 messages from `conversation_history` in the snapshot
-6. Researcher can call `POST /api/interviews/{id}/override-topic` to force topic focus
+2. Server sends `{"type": "initial"}` then full `{"type": "state"}` snapshots after each graph step
+3. `SpeechOrb` / respondent-facing `agentStatus` is updated only from `{"type": "agent_status"}` messages — not from the `agent_status` field embedded in state snapshots
+4. `UrgencyHUD` updates ring and bar from `time_elapsed_mins / time_allocated_mins`; ring color and pulse speed escalate: normal (blue, static) → caution (amber, 1.5s pulse) → urgent (orange, 1s pulse) → wrap-up (red, 0.6s pulse)
+5. `CompletenessScore` animates to the new value over 500ms on each state update
+6. `CoverageDigest` auto-shows for 10 seconds when `conversation_summary` changes
+7. Researcher can call `POST /api/interviews/{id}/override-topic` to force topic focus
 
 ---
+
+## 9. LiveKit Audio Pipeline (Phase 36-livekit)
+
+The `src/api/livekit_agent.py` module implements the backend participant that joins a LiveKit room and drives the interview conversation loop outside of the LangGraph graph's voice interface abstraction. This is the primary audio path for web-mode interviews.
+
+### Architecture
+
+```
+Respondent Browser
+  └── publishes mic audio → LiveKit room
+                                  ↓
+                     InterviewAudioSubscriber
+                     (Silero VAD, 1.5s silence)
+                                  ↓
+                       transcribe_audio()
+                       (Whisper via subprocess)
+                                  ↓
+                     LangGraph interviewer_node
+                     (generates next utterance)
+                                  ↓
+                        synthesize_tts()
+                        (KokoroTTS via tts_venv)
+                                  ↓
+                     InterviewAudioPublisher
+                     (publishes TTS track to room)
+                                  ↓
+                  Respondent Browser plays TTS audio
+
+Parallel path → StateBroadcaster.broadcast_state()
+             → StateBroadcaster.broadcast_agent_status()
+             → /ws/researcher/{id} → Control Room
+```
+
+### Key Classes
+
+**`LiveKitInterviewAgent`**: Top-level agent task. Owns the LiveKit room connection, the `InterviewAudioSubscriber`, and the main interview loop. Calls `_run_interview_turn()` for each respondent utterance. Exposes `stop_gracefully()` for instant termination — injects a `b""` sentinel into the utterance queue so the blocked `async for` in the subscriber loop wakes immediately; then writes the report and cancels the task.
+
+**`InterviewAudioSubscriber`**: Subscribes to the respondent's audio track. Runs two concurrent tasks:
+- `_push_frames()`: Reads `AudioFrame` events from the LiveKit track and feeds them to the Silero VAD stream.
+- `_consume_vad()`: Reads `VADEventType.END_OF_SPEECH` events from the stream; accumulates frames into a complete utterance and puts it in `_utterance_queue`.
+
+Exposes `suppress()` / `resume()` for echo suppression: VAD events are discarded during TTS playback, and any echo utterances that slipped through the queue are drained on `resume()`.
+
+**`InterviewAudioPublisher`**: Creates a `rtc.AudioSource` and publishes a local audio track to the room. `capture_pcm16()` streams WAV audio to the room at real-time pace (10ms frames via `AudioSource.capture_frame()`), which inherently paces at the correct playback speed.
+
+### TTS Pipeline (`synthesize_tts`)
+
+Calls `TTS_VENV_PYTHON TTS_HELPER --text "..."` as a subprocess. The helper returns raw float32 PCM at 24kHz. This is converted via `_pcm_f32_to_wav()` to a RIFF WAV (with sample rate in header) so `capture_pcm16()` can read the sample rate correctly. Duration is calculated via `_wav_duration_secs()` which reads the WAV header — not from byte count (which would assume wrong sample rate).
+
+Falls back to macOS `say` if `TTS_VENV_PYTHON` or `TTS_HELPER` env vars are not set.
+
+### STT Pipeline (`transcribe_audio`)
+
+Receives raw `bytes` (int16 PCM) from the subscriber. Writes to a temp WAV file using `soundfile` with `int16` dtype. Calls `WHISPER_BIN --model WHISPER_MODEL --output-txt` as a subprocess and reads the `.txt` output. Strips timestamp prefixes via regex: `r"\[[\d:.,\s]+-->\s*[\d:.,\s]+\]\s*"`.
+
+### Echo Suppression
+
+Without suppression, the respondent's speakers pick up the agent's TTS audio, VAD fires on the echo, and the echo is queued as the next "respondent answer" — one turn behind, compounding each turn. `suppress()` is called before `capture_pcm16()` starts; `resume()` is called after `asyncio.sleep(0.5)` tail buffer. `resume()` also drains any utterances in the queue that arrived during playback.
+
+### Agent Status Broadcasts
+
+At each phase transition, `livekit_agent.py` calls `await broadcaster.broadcast_agent_status(interview_id, status)`:
+- `"thinking"` — after `END_OF_SPEECH`, before STT + LLM complete
+- `"speaking"` — before `capture_pcm16()` starts streaming TTS
+- `"listening"` — after `resume()` restores VAD
+
+The respondent's `SpeechOrb` and researcher's agent status indicator both update from these messages.
+
+### Environment Variables (LiveKit)
+
+| Env Var | Purpose |
+|---|---|
+| `LIVEKIT_URL` | LiveKit server URL — must use `127.0.0.1` not `localhost` (macOS resolves `localhost` → `::1` which fails ICE) |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | JWT signing credentials |
+| `VAD_SILENCE_DURATION` | Silero VAD silence threshold in seconds (default: 1.5) |
+| `VAD_MIN_SPEECH` | Minimum speech duration to register as utterance (default: 0.2) |
+| `WHISPER_BIN` | Path to `whisper-cli` binary |
+| `WHISPER_MODEL` | Path to Whisper `.bin` model file |
+| `TTS_VENV_PYTHON` | Python interpreter in `tts_venv` (has KokoroTTS installed) |
+| `TTS_HELPER` | Path to `tts_helper.py` |
