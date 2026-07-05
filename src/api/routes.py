@@ -374,23 +374,25 @@ async def _create_agent_token(room_name: str, url: str) -> dict:
 
 
 @router.post("/interviews/livekit/{interview_id}/stop")
-async def stop_livekit_interview(interview_id: str) -> dict[str, str]:
-    """Stop a running LiveKit interview."""
-    from src.api.livekit_agent import stop_livekit_interview as _stop_livekit, _running_livekit_agents
+async def stop_livekit_interview(interview_id: str) -> dict:
+    """Stop a running LiveKit interview gracefully (plays closing, writes report)."""
+    from src.api.livekit_agent import _running_livekit_agents
 
+    agent = _running_livekit_agents.get(interview_id)
     in_tasks = interview_id in _running_interviews
-    in_agents = interview_id in _running_livekit_agents
-    if not in_tasks and not in_agents:
+
+    if not agent and not in_tasks:
         raise HTTPException(status_code=404, detail=f"Interview {interview_id} not found")
 
-    # Stop the LiveKit agent (also removes from _running_livekit_agents)
-    await _stop_livekit(interview_id)
+    report_path = None
+    if agent:
+        # Graceful stop: exit loop → play closing → write report
+        report_path = await agent.stop_gracefully(timeout=90.0)
+        _running_livekit_agents.pop(interview_id, None)
 
-    # Remove from task registry
     _running_interviews.pop(interview_id, None)
-
-    logger.info("LiveKit interview %s stopped via API", interview_id)
-    return {"interview_id": interview_id, "status": "stopping"}
+    logger.info("LiveKit interview %s stopped gracefully, report=%s", interview_id, report_path)
+    return {"interview_id": interview_id, "status": "stopped", "report_path": report_path}
 
 
 @router.post("/interviews/{interview_id}/override-topic")

@@ -101,6 +101,21 @@ class StateBroadcaster:
             if not clients:
                 _researcher_clients.pop(interview_id, None)
 
+    async def broadcast_agent_status(self, interview_id: str, status: str) -> None:
+        """Send a lightweight agent-status-only message — does NOT overwrite the
+        researcher's full state snapshot. Handled separately in useResearcherWS."""
+        msg = json.dumps({"type": "agent_status", "status": status})
+        async with _researcher_lock:
+            clients = _researcher_clients.get(interview_id, set())
+            dead: set[WebSocket] = set()
+            for ws in list(clients):
+                try:
+                    await ws.send_text(msg)
+                except Exception:
+                    dead.add(ws)
+            for ws in dead:
+                clients.discard(ws)
+
     async def connect_respondent(self, session_id: str, ws: WebSocket) -> None:
         """Register a respondent WebSocket for a session."""
         await ws.accept()

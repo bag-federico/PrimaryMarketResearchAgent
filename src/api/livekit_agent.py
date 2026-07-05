@@ -68,8 +68,37 @@ class InterviewAudioSubscriber:
         self._participant_identity = participant_identity
         self._sample_rate = sample_rate
         self._channels = channels
-        self._vad = silero.VAD.load(sample_rate=sample_rate)
+        # min_silence_duration: how long a pause must last before END_OF_SPEECH fires.
+        # Default (0.55s) is too aggressive for interview use — natural speech has
+        # 1-2s pauses between sentences. 1.5s allows mid-sentence breathing without
+        # cutting off the respondent.
+        self._vad = silero.VAD.load(
+            sample_rate=sample_rate,
+            min_silence_duration=float(os.environ.get("VAD_SILENCE_DURATION", "1.5")),
+            min_speech_duration=float(os.environ.get("VAD_MIN_SPEECH", "0.2")),
+        )
         self._stream = self._vad.stream()
+        # Set to True while agent TTS is playing to suppress acoustic-echo utterances
+        self._suppressed: bool = False
+        # Exposed so _run_interview can drain echo-accumulated items after TTS
+        self._utterance_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def suppress(self) -> None:
+        """Call before TTS plays — new END_OF_SPEECH events are discarded."""
+        self._suppressed = True
+
+    def resume(self) -> None:
+        """Call after TTS finishes — drain any echo utterances, then resume."""
+        self._suppressed = False
+        drained = 0
+        while not self._utterance_queue.empty():
+            try:
+                self._utterance_queue.get_nowait()
+                drained += 1
+            except asyncio.QueueEmpty:
+                break
+        if drained:
+            logger.debug("[subscriber] Drained %d echo utterance(s) after TTS", drained)
 
     async def listen(self) -> AsyncGenerator[bytes, None]:
         """Subscribe to the respondent's audio track and yield complete
@@ -110,27 +139,22 @@ class InterviewAudioSubscriber:
             )
             return
 
-        # Tracks are auto-subscribed when the agent joins the room with subscribe
-        # permissions. Pass the RemoteAudioTrack directly to AudioStream.
-        # Request 16kHz directly so the LiveKit SDK handles the resampling instead
-        # of our manual interpolation step — one less conversion in the hot path.
         logger.info("Streaming audio from %s", self._participant_identity)
         audio_stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
-        utterance_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
         async def _push_frames() -> None:
-            """Push audio frames from the room into the VAD stream."""
             async for event in audio_stream:
                 frame: rtc.AudioFrame = event.frame
-                # AudioStream already delivers 16kHz, but guard in case of mismatch
                 if frame.sample_rate != 16000:
                     frame = self._resample_frame(frame, 16000)
                 self._stream.push_frame(frame)
 
         async def _consume_vad() -> None:
-            """Consume VAD events and put complete utterances in the queue."""
             async for vad_event in self._stream:
                 if vad_event.type == vad_lib.VADEventType.END_OF_SPEECH:
+                    if self._suppressed:
+                        logger.debug("[subscriber] Suppressed echo utterance (TTS playing)")
+                        continue
                     all_data = b"".join(f.data for f in vad_event.frames)
                     audio_np = np.frombuffer(all_data, dtype=np.int16)
                     utterance_bytes = audio_np.tobytes()
@@ -139,16 +163,15 @@ class InterviewAudioSubscriber:
                         len(audio_np),
                         vad_event.speech_duration,
                     )
-                    await utterance_queue.put(utterance_bytes)
-            await utterance_queue.put(b"")  # sentinel on stream end
+                    await self._utterance_queue.put(utterance_bytes)
+            await self._utterance_queue.put(b"")  # sentinel on stream end
 
-        # Run frame pusher and VAD consumer concurrently
         push_task = asyncio.create_task(_push_frames())
         vad_task = asyncio.create_task(_consume_vad())
 
         try:
             while True:
-                utterance = await utterance_queue.get()
+                utterance = await self._utterance_queue.get()
                 if not utterance:
                     break
                 yield utterance
@@ -462,7 +485,7 @@ class LiveKitInterviewAgent:
         self,
         interview_id: str,
         topics: list[str],
-        time_mins: float = 10.0,
+        time_mins: float = 60.0,
         url: str = "",
         token: str = "",
         room_name: str = "",
@@ -477,6 +500,12 @@ class LiveKitInterviewAgent:
         self._room_name = room_name or f"interview-{self._raw_id}"
         self._running = False
         self._task: asyncio.Task | None = None
+        # Graceful stop: set to True to exit the loop cleanly and generate a report
+        self._stop_graceful: bool = False
+        # Kept in sync with _run_interview so stop_gracefully() can write a report
+        self._conversation_history: list[dict] = []
+        self._topic_coverage: dict[str, str] = {}
+        self._report_path: str | None = None
 
     async def start(self) -> None:
         """Start the agent — join the LiveKit room and begin the interview loop."""
@@ -500,7 +529,7 @@ class LiveKitInterviewAgent:
             )
 
     async def stop(self) -> None:
-        """Stop the agent and leave the room."""
+        """Stop the agent immediately (hard cancel)."""
         self._running = False
         if self._task:
             self._task.cancel()
@@ -509,13 +538,63 @@ class LiveKitInterviewAgent:
             except asyncio.CancelledError:
                 pass
 
+    async def stop_gracefully(self, timeout: float = 60.0) -> str | None:
+        """Signal the interview to finish gracefully: play closing, write report.
+
+        Sets the stop flag so the main loop exits after the current turn, then
+        waits up to `timeout` seconds for the task to complete naturally.
+        Returns the report path if a report was written, otherwise None.
+        """
+        self._stop_graceful = True
+        self._running = False  # also stops the listen loop
+        if self._task and not self._task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                # Hard-cancel if graceful shutdown exceeds timeout
+                self._task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._task
+        return self._report_path
+
+    def _write_report(self) -> str | None:
+        """Write a Markdown report from the interview conversation history."""
+        import datetime
+        if not self._conversation_history:
+            return None
+        try:
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            report_path = f"interview_report_{ts}.md"
+            lines = [
+                f"# Interview Report — {ts}",
+                f"\n**Interview ID:** {self._interview_id}",
+                f"**Topics:** {', '.join(self._topics) or 'N/A'}",
+                "\n## Topic Coverage",
+            ]
+            for topic, status in self._topic_coverage.items():
+                icon = "✓" if status == "fully_covered" else "~" if status == "partially_covered" else "○"
+                lines.append(f"- {icon} **{topic}**: {status.replace('_', ' ')}")
+            lines.append("\n## Transcript\n")
+            for msg in self._conversation_history:
+                role = "**Interviewer**" if msg.get("type") == "ai" else "**Respondent**"
+                content = msg.get("content", "").strip()
+                if content:
+                    lines.append(f"{role}: {content}\n")
+            with open(report_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            logger.info("Interview report written: %s", report_path)
+            return report_path
+        except Exception as e:
+            logger.error("Failed to write interview report: %s", e)
+            return None
+
     async def _run_interview(self) -> None:
         """Main interview loop: join room → listen → LangGraph → TTS → repeat."""
         room = rtc.Room()
 
         # Track state across turns
         turn_count = 0
-        max_turns = int(os.environ.get("MAX_INTERVIEW_TURNS", "20"))
+        max_turns = int(os.environ.get("MAX_INTERVIEW_TURNS", "100"))
         conversation_history: list[dict] = []
         topic_coverage: dict[str, str] = {t: "unaddressed" for t in self._topics}
         current_topic: str | None = None
@@ -590,8 +669,15 @@ class LiveKitInterviewAgent:
 
         tts_audio = await synthesize_tts(greeting)
         if tts_audio:
+            await broadcaster.broadcast_agent_status(self._interview_id, "speaking")
+            subscriber.suppress()
             await publisher.capture_pcm16(tts_audio)
-            await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.5)
+            # capture_pcm16 paces frames at real-time (10ms per frame via capture_frame).
+            # The additional sleep would double the wait — keep only a short tail buffer.
+            await asyncio.sleep(0.5)
+            subscriber.resume()  # drains echo accumulated during playback
+        # Tell respondent to speak NOW — this is the missing status after the greeting.
+        await broadcaster.broadcast_agent_status(self._interview_id, "listening")
 
         conversation_history.append({"type": "ai", "content": greeting})
 
@@ -614,31 +700,44 @@ class LiveKitInterviewAgent:
                 {"type": "ai", "content": greeting[:500]}
             ],
             "time_allocated_mins": self._time_mins,
+            "agent_status": "listening",  # greeting done, now waiting for respondent
             "timestamp": asyncio.get_running_loop().time(),
         }
         await broadcaster.broadcast_state(self._interview_id, snapshot)
         logger.info("Agent ready — greeting broadcast for interview %s", self._interview_id)
 
+        # Keep instance vars in sync so stop_gracefully() can write a report
+        self._conversation_history = conversation_history
+        self._topic_coverage = topic_coverage
+
         # --- Main interview loop ---
         async for utterance_audio in subscriber.listen():
-            if not self._running:
+            if not self._running or self._stop_graceful:
                 break
+
+            # Sync history for report generation on graceful stop
+            self._conversation_history = conversation_history
+            self._topic_coverage = topic_coverage
 
             turn_count += 1
             elapsed_mins = (asyncio.get_running_loop().time() - start_time) / 60.0
 
-            # Check termination conditions
+            # Only enforce time/turn limits when NOT in open-ended mode
             if turn_count > max_turns:
                 logger.info("Max turns (%d) reached", max_turns)
                 break
-            if elapsed_mins > self._time_mins * 1.2:
-                logger.info("Time budget exceeded (%.1f min)", elapsed_mins)
+            if elapsed_mins > self._time_mins:
+                logger.info("Time budget reached (%.1f min)", elapsed_mins)
                 break
+
+            # Speech detected → tell the respondent we're processing
+            await broadcaster.broadcast_agent_status(self._interview_id, "thinking")
 
             # Transcribe
             transcript = await transcribe_audio(utterance_audio)
             if not transcript or not transcript.strip():
                 logger.debug("Empty transcript, skipping turn")
+                await broadcaster.broadcast_agent_status(self._interview_id, "listening")
                 continue
 
             logger.info("[Respondent] Turn %d: '%s'", turn_count, transcript[:200])
@@ -662,15 +761,21 @@ class LiveKitInterviewAgent:
             )
 
             if not utterance:
+                await broadcaster.broadcast_agent_status(self._interview_id, "listening")
                 continue
 
-            # Speak TTS
+            # Speak TTS — suppress VAD during playback to avoid echo re-queuing.
+            # capture_pcm16 already paces at real-time via capture_frame(10ms frames),
+            # so we only need a short tail buffer — NOT an extra full-duration sleep.
             tts_audio = await synthesize_tts(utterance)
             if tts_audio:
+                await broadcaster.broadcast_agent_status(self._interview_id, "speaking")
+                subscriber.suppress()
                 await publisher.capture_pcm16(tts_audio)
-                # Wait for TTS to finish before listening again
-                await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.3)
+                await asyncio.sleep(0.5)   # tail buffer for last frames to reach browser
+                subscriber.resume()        # drains any echo that slipped through
 
+            await broadcaster.broadcast_agent_status(self._interview_id, "listening")
             conversation_history.append({"type": "ai", "content": utterance})
 
             # --- Evaluate response & update coverage ---
@@ -712,10 +817,16 @@ class LiveKitInterviewAgent:
         # --- Closing ---
         await self._play_closing(publisher, topic_coverage, conversation_history)
 
+        # Write report (always — normal end or graceful stop)
+        self._conversation_history = conversation_history
+        self._topic_coverage = topic_coverage
+        self._report_path = self._write_report()
+
         # Leave room
         await room.disconnect()
         self._running = False
-        logger.info("LiveKit interview agent finished: interview=%s, turns=%d", self._interview_id, turn_count)
+        logger.info("LiveKit interview agent finished: interview=%s, turns=%d, report=%s",
+                    self._interview_id, turn_count, self._report_path)
 
     def _select_topic(self, coverage: dict[str, str], current: str | None) -> str:
         """Select the next topic to cover using strategic selection."""
@@ -890,7 +1001,7 @@ Response: {response}
         tts_audio = await synthesize_tts(closing)
         if tts_audio:
             await publisher.capture_pcm16(tts_audio)
-            await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.5)
+            await asyncio.sleep(0.5)  # tail buffer — capture_pcm16 already real-time paced
 
         # Push final state
         snapshot = {

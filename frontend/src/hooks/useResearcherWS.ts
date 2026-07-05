@@ -4,6 +4,7 @@ import type { InterviewStateSnapshot, ConversationMessage } from '@/types/interv
 type ServerMessageType =
   | { type: 'initial'; interview_id: string; timestamp: number }
   | { type: 'state'; data: InterviewStateSnapshot }
+  | { type: 'agent_status'; status: string }
   | { type: 'connected'; session_id: string; timestamp: number }
 
 function parseMessage(msg: string): ConversationMessage | null {
@@ -26,13 +27,17 @@ function parseMessage(msg: string): ConversationMessage | null {
 interface UseResearcherWSOptions {
   interviewId: string
   onStateUpdate?: (snapshot: InterviewStateSnapshot) => void
+  onAgentStatus?: (status: string) => void
 }
 
-function useResearcherWS({ interviewId, onStateUpdate }: UseResearcherWSOptions) {
+function useResearcherWS({ interviewId, onStateUpdate, onAgentStatus }: UseResearcherWSOptions) {
   const [connected, setConnected] = useState(false)
   const [snapshot, setSnapshot] = useState<InterviewStateSnapshot | null>(null)
   const [messages, setMessages] = useState<ConversationMessage[]>([])
+  const [agentStatus, setAgentStatus] = useState<string>('idle')
   const [error, setError] = useState<string | null>(null)
+  const onAgentStatusRef = useRef(onAgentStatus)
+  onAgentStatusRef.current = onAgentStatus
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelledRef = useRef(false)
@@ -84,6 +89,9 @@ function useResearcherWS({ interviewId, onStateUpdate }: UseResearcherWSOptions)
             }
             setMessages(allMsgs)
           }
+        } else if (msg.type === 'agent_status') {
+          setAgentStatus(msg.status)
+          onAgentStatusRef.current?.(msg.status)
         } else if (msg.type === 'initial' || msg.type === 'connected') {
           // Connected — waiting for first state snapshot
         }
@@ -131,7 +139,7 @@ function useResearcherWS({ interviewId, onStateUpdate }: UseResearcherWSOptions)
     }
   }, [connect])
 
-  return { connected, snapshot, messages, error, reconnect: connect, disconnect }
+  return { connected, snapshot, messages, agentStatus, error, reconnect: connect, disconnect }
 }
 
 export default useResearcherWS

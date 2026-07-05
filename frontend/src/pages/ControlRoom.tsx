@@ -18,6 +18,7 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
   const [activeInterviewId, setActiveInterviewId] = useState(interviewId)
   const [starting, setStarting] = useState(false)
   const [topicsInput, setTopicsInput] = useState('pricing sensitivity, brand perception, market entry strategy')
+  const [durationMins, setDurationMins] = useState(60)
 
   const navigateRef = useRef(navigate)
   navigateRef.current = navigate
@@ -35,7 +36,7 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
         body: JSON.stringify({
           interview_id: activeInterviewId,
           topics: topics.length > 0 ? topics : ['general market feedback'],
-          time_allocated_mins: 10,
+          time_allocated_mins: durationMins,
         }),
       })
       if (res.ok) {
@@ -54,7 +55,7 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
     } finally {
       setStarting(false)
     }
-  }, [activeInterviewId])
+  }, [activeInterviewId, topicsInput, durationMins])
 
   const { connected, snapshot, messages, reconnect } = useResearcherWS({
     interviewId: activeInterviewId,
@@ -75,7 +76,11 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
     window.open(`/api/reports/${interviewId}`, '_blank')
   }, [interviewId])
 
-  const topics = snapshot ? Object.keys(snapshot.topic_coverage || {}) : []
+  // Use snapshot topics when available; fall back to the researcher's input box
+  const topicsFromInput = topicsInput.split(',').map(t => t.trim()).filter(Boolean)
+  const topics = snapshot && Object.keys(snapshot.topic_coverage || {}).length > 0
+    ? Object.keys(snapshot.topic_coverage)
+    : topicsFromInput
   const topicConfidence = snapshot?.topic_confidence || {}
   const topicTurnCounts = snapshot?.topic_turn_counts || {}
 
@@ -139,11 +144,29 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
                 fontSize: 12,
                 border: '1px solid #d1d5db',
                 borderRadius: 6,
-                width: 300,
+                width: 280,
                 color: '#374151',
               }}
               title="Comma-separated research topics"
             />
+            <input
+              type="number"
+              value={durationMins}
+              onChange={(e) => setDurationMins(Math.max(1, parseInt(e.target.value) || 60))}
+              min={1}
+              max={180}
+              style={{
+                padding: '5px 8px',
+                fontSize: 12,
+                border: '1px solid #d1d5db',
+                borderRadius: 6,
+                width: 68,
+                color: '#374151',
+                textAlign: 'center',
+              }}
+              title="Interview duration in minutes"
+            />
+            <span style={{ fontSize: 11, color: '#9ca3af', whiteSpace: 'nowrap' }}>min</span>
             <button
               onClick={handleStartInterview}
               disabled={starting}

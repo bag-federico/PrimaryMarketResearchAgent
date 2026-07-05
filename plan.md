@@ -4112,3 +4112,52 @@ Selected device IDs are read from `sessionStorage` in `RespondentView.tsx` and p
 | `frontend/src/pages/RespondentView.tsx` | Removed `DeviceSelector` and `StartAudio`; reads device IDs from `sessionStorage`; passes them to LiveKit via `options.audioCaptureDefaults` |
 | `frontend/src/pages/ControlRoom.tsx` | Added `topicsInput` state and text input in top bar; sends parsed topics to backend; added "Respondent link" next to interview ID |
 | `frontend/src/App.tsx` | Added `/researcher` route (no ID) that redirects to `/researcher/interview_{timestamp}`; imported `Navigate` |
+
+---
+
+## Phase 36e2e-fix3: Topic Selection, Echo Suppression & Speech Orb UI
+
+**Goal:** Fix three issues found in live interview testing: (1) researcher topic input had stale closure bug and Override Topic dropdown was empty, (2) agent responded with previous answers due to acoustic echo accumulation, (3) respondent had no visual cue for speaking vs listening.
+
+**Files:** `frontend/src/pages/ControlRoom.tsx`, `src/api/livekit_agent.py`, `frontend/src/components/SpeechOrb.tsx`, `frontend/src/pages/RespondentView.tsx`
+
+**Status: COMPLETED**
+
+### Bug 1: Topics stale closure + Override Topic broken
+
+**Root cause A — stale closure:** `handleStartInterview` had `useCallback([activeInterviewId])` as its dependency but captured `topicsInput` from the outer scope. When the researcher changed topics, the callback still sent the initial empty `[]`. **Fix:** Added `topicsInput` to the dependency array.
+
+**Root cause B — empty Override Topic dropdown:** `topics` was derived from `snapshot.topic_coverage` which is `null` before the interview starts. The dropdown had no options. **Fix:** Fall back to `topicsInput.split(',')` when no snapshot is available, so the dropdown has options immediately.
+
+### Bug 2: Accumulative delay (acoustic echo re-queuing)
+
+**Root cause:** The `InterviewAudioSubscriber`'s VAD kept running while TTS audio was playing through the respondent's speakers. The browser's mic captured the TTS audio (acoustic echo), the Silero VAD fired `END_OF_SPEECH`, and the echo was queued as the next "respondent utterance". The agent then processed the echo as a real answer — one turn behind, compounding each turn.
+
+**Fix:** Added `suppress()` / `resume()` methods to `InterviewAudioSubscriber`:
+- `suppress()`: sets `self._suppressed = True` — `END_OF_SPEECH` events are logged and discarded instead of queued
+- `resume()`: clears the flag AND drains any utterances that slipped through (safety net), logging the drain count
+
+These are called in `_run_interview()` immediately before and after every `capture_pcm16()` + `asyncio.sleep()` TTS block, for both the greeting and every turn utterance.
+
+### Bug 3: No speaking/listening visual indicator
+
+**Implementation:** New `SpeechOrb.tsx` component with three states:
+- `speaking`: vivid indigo/violet gradient sphere with 3 expanding rings radiating outward, breathing scale animation
+- `listening`: light grey sphere, gentle breathing pulse (scale 0.94 → 1.02)
+- `idle`: static neutral grey sphere
+
+State detection in `RespondentView.tsx`:
+- If a remote audio track is present (`useTracks` filtered to non-local) → `speaking` (agent TTS is playing)
+- If `last_interviewer_utterance` changed in the WebSocket snapshot → transition `speaking` → `listening` after 500ms
+- If `agent_status: "listening"` arrives in the broadcast → `listening`
+
+The agent now includes `agent_status` (`"speaking"` / `"listening"`) in its state broadcasts. The respondent sees a label: "Interviewer speaking" or "Listening…" below the orb.
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `frontend/src/pages/ControlRoom.tsx` | Added `topicsInput` to `handleStartInterview` dependency array; fallback topics from input when snapshot is empty |
+| `src/api/livekit_agent.py` | Added `suppress()` / `resume()` / `_suppressed` + `_utterance_queue` as instance vars on `InterviewAudioSubscriber`; `_consume_vad` checks `_suppressed`; `resume()` drains echo items; wired suppress/resume around all TTS playback; added `agent_status` field to broadcasts |
+| `frontend/src/components/SpeechOrb.tsx` | **New** — OpenAI-style sphere with CSS keyframe animations for speaking (indigo gradient + rings) and listening (grey breathing pulse) states |
+| `frontend/src/pages/RespondentView.tsx` | Replaced `MicPulse` with `SpeechOrb`; added `orbState` / `effectiveOrbState` derived from remote tracks + snapshot changes; removed unused `useLocalParticipant` import |

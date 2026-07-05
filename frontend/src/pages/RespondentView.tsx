@@ -11,21 +11,19 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import {
   LiveKitRoom,
   RoomAudioRenderer,
-  useLocalParticipant,
-  useTracks,
   useConnectionState,
 } from '@livekit/components-react'
-import { Track } from 'livekit-client'
 import '@livekit/components-styles'
 
-import MicPulse from '../components/MicPulse'
+import SpeechOrb from '../components/SpeechOrb'
+import type { OrbState } from '../components/SpeechOrb'
 import CoverageDigest from '../components/CoverageDigest'
 import TopicTransition from '../components/TopicTransition'
 import ConnectionStatus from '../components/ConnectionStatus'
 import useResearcherWS from '../hooks/useResearcherWS'
 import type { InterviewStateSnapshot } from '../types/interview'
 
-type MicState = 'idle' | 'listening' | 'speaking'
+// OrbState imported from SpeechOrb
 
 // ---------------------------------------------------------------------------
 // Inner component inside LiveKitRoom
@@ -38,6 +36,7 @@ function InterviewUI({
   snapshot,
   interviewEnded,
   agentReady,
+  agentStatus,
   onRetryAudio,
 }: {
   fetchError: string | null
@@ -46,24 +45,20 @@ function InterviewUI({
   snapshot: InterviewStateSnapshot | null
   interviewEnded: boolean
   agentReady: boolean
+  agentStatus: string
   onRetryAudio: () => void
 }) {
   const _connState = useConnectionState()
   const livekitConnected: boolean = typeof _connState === 'string' && _connState === 'connected'
-  const localParticipant = useLocalParticipant()
-  // useTracks with explicit sources so livekit-client properly filters subscribed tracks
-  const remoteAudioTracks = useTracks(
-    [Track.Source.Microphone, Track.Source.ScreenShareAudio, Track.Source.Unknown],
-    { onlySubscribed: true },
-  ).filter((t) => !t.participant.isLocal)
 
-  const micState: MicState = (() => {
-    if (fetchError || !wsConnected) return 'idle'
-    const isMicActive = localParticipant.microphoneTrack !== undefined
-    const agentSpeaking = remoteAudioTracks.length > 0
-    if (agentSpeaking) return 'speaking'
-    if (isMicActive) return 'listening'
-    return 'idle'
+  // Derive orb state from agentStatus (broadcast by backend at each transition).
+  // Never use remote track presence — the track is always published (even in silence).
+  const effectiveOrbState: OrbState = (() => {
+    if (!agentReady) return 'idle'
+    if (agentStatus === 'speaking')  return 'speaking'
+    if (agentStatus === 'thinking')  return 'thinking'
+    if (agentStatus === 'listening') return 'listening'
+    return 'listening' // default once interview starts
   })()
 
   const connectionIssues: string[] = []
@@ -147,25 +142,16 @@ function InterviewUI({
                 previousTopic={snapshot?.previous_topic ?? null}
                 currentTopic={snapshot?.current_topic ?? null}
               />
-              <>
-                <MicPulse state={micState} />
-                {snapshot?.current_topic && (
-                  <p
-                    style={{
-                      marginTop: 16,
-                      fontSize: 16,
-                      color: '#6b7280',
-                      fontWeight: 500,
-                    }}
-                  >
-                    {snapshot.current_topic}
-                  </p>
-                )}
-                <CoverageDigest
-                  conversationSummary={snapshot?.conversation_summary ?? ''}
-                  topicCoverage={snapshot?.topic_coverage ?? {}}
-                />
-              </>
+              <SpeechOrb state={effectiveOrbState} size={140} />
+              {snapshot?.current_topic && (
+                <p style={{ marginTop: 8, fontSize: 15, color: '#6b7280', fontWeight: 500 }}>
+                  {snapshot.current_topic}
+                </p>
+              )}
+              <CoverageDigest
+                conversationSummary={snapshot?.conversation_summary ?? ''}
+                topicCoverage={snapshot?.topic_coverage ?? {}}
+              />
             </>
           )}
         </>
@@ -292,8 +278,8 @@ function RespondentView() {
     }
   }, [token, checkAgentReady, agentReady])
 
-  // Subscribe to researcher WebSocket for state updates
-  const { connected: wsConnected, error: wsError } = useResearcherWS({
+  // Subscribe to researcher WebSocket for state + agent_status updates
+  const { connected: wsConnected, error: wsError, agentStatus } = useResearcherWS({
     interviewId: id,
     onStateUpdate: (s) => {
       setSnapshot(s)
@@ -408,6 +394,7 @@ function RespondentView() {
         snapshot={snapshot}
         interviewEnded={interviewEnded}
         agentReady={agentReady}
+        agentStatus={agentStatus}
         onRetryAudio={handleRetryAudio}
       />
     </LiveKitRoom>

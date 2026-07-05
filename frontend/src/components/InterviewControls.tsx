@@ -41,7 +41,9 @@ function InterviewControls({
 
   const handleStop = async () => {
     try {
-      await fetch(`/api/interviews/${interviewId}/stop`, { method: 'POST' })
+      // LiveKit interviews use the livekit-specific stop endpoint which plays
+      // a closing statement and generates a transcript report before exiting.
+      await fetch(`/api/interviews/livekit/${interviewId}/stop`, { method: 'POST' })
     } catch (e) {
       console.error('Stop failed:', e)
     }
