@@ -4161,3 +4161,49 @@ The agent now includes `agent_status` (`"speaking"` / `"listening"`) in its stat
 | `src/api/livekit_agent.py` | Added `suppress()` / `resume()` / `_suppressed` + `_utterance_queue` as instance vars on `InterviewAudioSubscriber`; `_consume_vad` checks `_suppressed`; `resume()` drains echo items; wired suppress/resume around all TTS playback; added `agent_status` field to broadcasts |
 | `frontend/src/components/SpeechOrb.tsx` | **New** — OpenAI-style sphere with CSS keyframe animations for speaking (indigo gradient + rings) and listening (grey breathing pulse) states |
 | `frontend/src/pages/RespondentView.tsx` | Replaced `MicPulse` with `SpeechOrb`; added `orbState` / `effectiveOrbState` derived from remote tracks + snapshot changes; removed unused `useLocalParticipant` import |
+
+---
+
+## Phase 36e2e-fix4: VAD Sensitivity, Stop Interview & Time Limit
+
+**Goal:** Fix three issues: (1) VAD too aggressive — short pauses cut off respondent mid-sentence, (2) Stop Interview button not working, (3) interviews time-limited to 10 minutes.
+
+**Status: COMPLETED — 176 tests pass**
+
+### Bug 1: VAD too sensitive (pauses cut off answers)
+
+**Root cause:** `silero.VAD.load()` default `min_silence_duration=0.55s` — any pause longer than half a second fires `END_OF_SPEECH`. Natural interview pauses between sentences are 1–2s.
+
+**Fix:** Increased to `min_silence_duration=1.5s`. Both parameters are now configurable via env vars:
+- `VAD_SILENCE_DURATION` (default: `1.5`)
+- `VAD_MIN_SPEECH` (default: `0.2` — filters out brief background noises)
+
+### Bug 2: Stop Interview not working (two separate bugs)
+
+**Root cause A — wrong HTTP endpoint:** `InterviewControls.tsx` called `/api/interviews/{id}/stop` (the old LangGraph voice route that sets a flag in `nodes.py`). LiveKit interviews use `/api/interviews/livekit/{id}/stop`. **Fixed: URL updated.**
+
+**Root cause B — 90-second hang:** `stop_gracefully()` called `asyncio.wait_for(asyncio.shield(task), timeout=90)` waiting for `_play_closing()` TTS to finish. The HTTP fetch blocked the browser for 90 seconds. The user saw nothing. **Fixed: `stop_gracefully()` now:**
+1. Sets stop flags
+2. Injects a sentinel into `_subscriber._utterance_queue` via `request_stop()` — the blocked `await queue.get()` wakes immediately instead of waiting for the next utterance
+3. Writes the report immediately from current history
+4. Cancels the task (no closing TTS — researcher triggered it)
+5. Returns in < 1 second
+
+**Root cause C — no-op `onStop`:** `InterviewControls` was called with `onStop={() => {}}`. Even if the backend succeeded, the UI never updated. **Fixed:** ControlRoom now has a real `handleStop` that calls the correct endpoint, checks the response, sets `stopped=true`, and stores `reportPath`. A green banner shows "✓ Interview stopped. Transcript saved: ..." with a Dismiss button.
+
+### Bug 3: Interviews time-limited to 10 minutes
+
+**Fixes:**
+- `time_mins` default in `LiveKitInterviewAgent` changed from `10.0` → `60.0` minutes
+- `MAX_INTERVIEW_TURNS` default raised from `20` → `100`
+- Time limit check changed from `elapsed > time_mins * 1.2` → `elapsed > time_mins` (removed 20% overshoot)
+- ControlRoom UI now has a duration input (default 60 min, range 1–180)
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/livekit_agent.py` | VAD: `min_silence_duration=1.5`, `min_speech_duration=0.2`, both env-configurable. `LiveKitInterviewAgent`: added `_stop_graceful`, `_subscriber`, `_conversation_history`, `_topic_coverage`, `_report_path` instance vars; added `stop_gracefully()` (instant, writes report, cancels task); added `_write_report()` (Markdown transcript); added `request_stop()` to `InterviewAudioSubscriber`; set `self._subscriber` in `_run_interview()`; default `time_mins=60`, `MAX_INTERVIEW_TURNS=100` |
+| `src/api/routes.py` | `stop_livekit_interview` endpoint calls `agent.stop_gracefully()` (async, instant), returns `report_path` |
+| `frontend/src/components/InterviewControls.tsx` | Stop URL changed to `/api/interviews/livekit/{id}/stop` |
+| `frontend/src/pages/ControlRoom.tsx` | Added `stopped`, `reportPath` state; added real `handleStop` async function; wired `onStop={handleStop}`; `canOperator={!stopped}`; added green "✓ Interview stopped" banner with report path and Dismiss button; duration input (default 60 min) |

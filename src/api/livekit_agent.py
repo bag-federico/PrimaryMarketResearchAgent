@@ -83,6 +83,17 @@ class InterviewAudioSubscriber:
         # Exposed so _run_interview can drain echo-accumulated items after TTS
         self._utterance_queue: asyncio.Queue[bytes] = asyncio.Queue()
 
+    def request_stop(self) -> None:
+        """Wake the listen() generator immediately by injecting a sentinel.
+
+        Used by LiveKitInterviewAgent.stop_gracefully() so the main loop exits
+        without waiting 60s for the next utterance to arrive.
+        """
+        try:
+            self._utterance_queue.put_nowait(b"")  # b"" is the sentinel → generator returns
+        except Exception:
+            pass
+
     def suppress(self) -> None:
         """Call before TTS plays — new END_OF_SPEECH events are discarded."""
         self._suppressed = True
@@ -506,6 +517,8 @@ class LiveKitInterviewAgent:
         self._conversation_history: list[dict] = []
         self._topic_coverage: dict[str, str] = {}
         self._report_path: str | None = None
+        # Subscriber reference so stop_gracefully() can wake the blocked listen loop
+        self._subscriber: "InterviewAudioSubscriber | None" = None
 
     async def start(self) -> None:
         """Start the agent — join the LiveKit room and begin the interview loop."""
@@ -538,23 +551,39 @@ class LiveKitInterviewAgent:
             except asyncio.CancelledError:
                 pass
 
-    async def stop_gracefully(self, timeout: float = 60.0) -> str | None:
-        """Signal the interview to finish gracefully: play closing, write report.
+    async def stop_gracefully(self) -> str | None:
+        """Stop the interview immediately, write a report, return the path.
 
-        Sets the stop flag so the main loop exits after the current turn, then
-        waits up to `timeout` seconds for the task to complete naturally.
-        Returns the report path if a report was written, otherwise None.
+        Does NOT wait for the closing TTS — the researcher clicked Stop and
+        expects instant feedback. The background task is cancelled after the
+        report is written from whatever history is available.
         """
         self._stop_graceful = True
-        self._running = False  # also stops the listen loop
+        self._running = False
+
+        # Wake the blocked listen() generator so it exits without waiting
+        # for the next utterance (which might never come).
+        if self._subscriber is not None:
+            self._subscriber.request_stop()
+
+        # Write report immediately from the state we have right now
+        if not self._report_path:
+            self._report_path = self._write_report()
+
+        # Broadcast a final "stopped" state to the researcher dashboard
+        try:
+            await broadcaster.broadcast_agent_status(self._interview_id, "idle")
+        except Exception:
+            pass
+
+        # Cancel the background task — don't wait for closing TTS
         if self._task and not self._task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(self._task), timeout=timeout)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                # Hard-cancel if graceful shutdown exceeds timeout
-                self._task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._task
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+
+        logger.info("Interview stopped by researcher: id=%s report=%s",
+                    self._interview_id, self._report_path)
         return self._report_path
 
     def _write_report(self) -> str | None:
@@ -624,6 +653,8 @@ class LiveKitInterviewAgent:
             room,
             participant_identity=f"respondent-{self._raw_id}",
         )
+        # Expose so stop_gracefully() can inject a sentinel to wake the listen loop
+        self._subscriber = subscriber
 
         # --- Wait for respondent to join AND publish their mic before greeting ---
         respondent_identity = f"respondent-{self._raw_id}"

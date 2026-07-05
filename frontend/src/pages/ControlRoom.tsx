@@ -17,6 +17,8 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
   const navigate = useNavigate()
   const [activeInterviewId, setActiveInterviewId] = useState(interviewId)
   const [starting, setStarting] = useState(false)
+  const [stopped, setStopped] = useState(false)
+  const [reportPath, setReportPath] = useState<string | null>(null)
   const [topicsInput, setTopicsInput] = useState('pricing sensitivity, brand perception, market entry strategy')
   const [durationMins, setDurationMins] = useState(60)
 
@@ -64,8 +66,25 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
     }, []),
   })
 
+  const handleStop = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/interviews/livekit/${activeInterviewId}/stop`, { method: 'POST' })
+      if (res.ok) {
+        const data = await res.json()
+        setStopped(true)
+        if (data.report_path) setReportPath(data.report_path)
+      } else {
+        console.error('Stop failed:', res.status, await res.text())
+      }
+    } catch (e) {
+      console.error('Stop request error:', e)
+    }
+  }, [activeInterviewId])
+
   const handleSelectInterview = useCallback((id: string) => {
     setActiveInterviewId(id)
+    setStopped(false)
+    setReportPath(null)
   }, [])
 
   const handleTopicOverride = useCallback((_topic: string) => {
@@ -73,8 +92,12 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
   }, [])
 
   const handleViewReport = useCallback(() => {
-    window.open(`/api/reports/${interviewId}`, '_blank')
-  }, [interviewId])
+    // Show report from disk path if we have it; otherwise fall back to API
+    const path = reportPath
+      ? `/api/reports/${encodeURIComponent(reportPath)}`
+      : `/api/reports/${activeInterviewId}`
+    window.open(path, '_blank')
+  }, [reportPath, activeInterviewId])
 
   // Use snapshot topics when available; fall back to the researcher's input box
   const topicsFromInput = topicsInput.split(',').map(t => t.trim()).filter(Boolean)
@@ -187,15 +210,41 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
           </div>
           <InterviewControls
             interviewId={activeInterviewId}
-            onStop={() => {}}
+            onStop={handleStop}
             onTopicOverride={handleTopicOverride}
             topics={topics}
-            canOperator={true}
+            canOperator={!stopped}
             onViewReport={handleViewReport}
           />
         </div>
 
         <ConnectionStatus state={connected ? 'connected' : 'disconnected'} onReconnect={reconnect} />
+
+        {stopped && (
+          <div style={{
+            background: '#f0fdf4',
+            borderBottom: '1px solid #86efac',
+            padding: '8px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 13,
+            color: '#166534',
+          }}>
+            <span style={{ fontWeight: 600 }}>✓ Interview stopped.</span>
+            {reportPath
+              ? <span>Transcript saved: <code style={{ fontSize: 12 }}>{reportPath}</code></span>
+              : <span>No transcript (no turns completed).</span>
+            }
+            <button
+              onClick={() => { setStopped(false); setReportPath(null) }}
+              style={{ marginLeft: 'auto', fontSize: 12, color: '#166534',
+                       background: 'none', border: 'none', cursor: 'pointer' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* Main content grid */}
         <div style={{
