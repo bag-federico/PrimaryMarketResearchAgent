@@ -68,6 +68,8 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
 | `topic_confidence` | `Annotated[dict[str, float], ...]` | Per-topic confidence scores (0-100) |
 | `_template` | `InterviewTemplate \| None` | YAML template with topic-specific sub-questions and settings |
 | `conversation_summary` | `str` | Running topic-level summary of conversations outside the sliding window (Phase 24) |
+| `previous_topic` | `str \| None` | The topic covered in the immediately preceding turn (Phase 29) |
+| `topic_transition_text` | `str \| None` | A natural-language transition cue shown to the respondent on topic switches (Phase 36) |
 
 ### Reducers
 
@@ -353,6 +355,8 @@ LLM calls use `_retry_invoke()` (sync) or `_retry_invoke_async()` (async) with c
 | `--aggregate` | Directory to aggregate interview reports |
 | `--aggregate-output` | Output path for aggregated report |
 | `--template` | YAML interview template file |
+| `--serve` | Run FastAPI web server instead of CLI interview |
+| `--serve-port` | Port for web server (default: 8000) |
 
 ### 7.3 Graph Persistence
 
@@ -383,5 +387,182 @@ topics:
 ```
 
 Loaded via `--template <path>`. Backward compatible: flat topic lists are wrapped as default templates.
+
+---
+
+## 8. Web Backend & Transport Layer (Phase 35a)
+
+The web backend provides a FastAPI-based HTTP + WebSocket server that serves as the entry point for the React dashboard.
+
+### Architecture
+
+```
+┌──────────────────────────────────────────────────────────┐
+│                        Frontend                          │
+│  ┌─────────────────────┐  ┌──────────────────────────┐  │
+│  │ Respondent Focus    │  │ Researcher Control Room  │  │
+│  │ Mode (React)        │  │ (React)                  │  │
+│  └─────────┬───────────┘  └──────────┬───────────────┘  │
+│            │                         │                   │
+│            │ HTTP + LiveKit WS       │ HTTP + WS         │
+│            └──────────┬──────────────┘                   │
+│                       ▼                                  │
+│            ┌───────────────────────┐                     │
+│            │  FastAPI Server       │                     │
+│            │  (src/api/)           │                     │
+│            │                       │                     │
+│            │  REST: /api/interviews│                     │
+│            │  WS:  /ws/researcher  │                     │
+│            │  Auth: JWT/API Key    │                     │
+│            └──────────┬────────────┘                     │
+│                       │                                  │
+│                       ▼                                  │
+│            ┌───────────────────────┐                     │
+│            │  LangGraph App        │                     │
+│            │  (existing src/)      │                     │
+│            └───────────────────────┘                     │
+└──────────────────────────────────────────────────────────┘
+```
+
+### Components
+
+| Component | File | Purpose |
+|---|---|---|
+| App Factory | `src/api/__init__.py` | `create_api_app()` — FastAPI app with CORS, static files, router mounting |
+| Server | `src/api/server.py` | ASGI setup, health check, frontend serving, uvicorn entry point |
+| REST Routes | `src/api/routes.py` | `/api/health`, `/api/interviews`, `/api/reports`, `/api/aggregate` |
+| WebSocket | `src/api/websocket.py` | `/ws/researcher/{id}` (full state), `/ws/respondent/{id}` (lightweight), `StateBroadcaster` |
+| Auth | `src/api/auth.py` | JWT tokens, API key mode, dev credentials, ASGI middleware |
+
+### REST Endpoints
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/api/health` | Health check — `{"status": "ok", "interviews_running": N}` |
+| GET | `/api/interviews` | List all interviews (running + completed) |
+| GET | `/api/interviews/{id}` | Get interview state |
+| POST | `/api/interviews` | Start new interview — body: `{"topics": [...], "time_allocated_mins": 10}` |
+| POST | `/api/interviews/{id}/stop` | Stop running interview |
+| GET | `/api/reports` | List generated reports |
+| GET | `/api/reports/{id}` | Get report (md + json) |
+| POST | `/api/aggregate` | Trigger aggregation — query: `?directory=reports` |
+
+### WebSocket State Broadcasting
+
+The `StateBroadcaster` class receives state updates via the `state_callback` parameter in `run_interview_async()`. When set, `run_interview_async()` uses `astream()` instead of `ainvoke()` to iterate through each node and invoke the callback after each state change. The callback serializes the state to a lightweight snapshot and pushes it to connected WebSocket clients.
+
+### State Snapshot Format
+
+```json
+{
+  "topic_coverage": {"pricing": "fully_covered", ...},
+  "urgency_level": "normal",
+  "time_elapsed_mins": 5.2,
+  "time_allocated_mins": 15.0,
+  "turn_count": 3,
+  "current_topic": "pricing",
+  "conversation_summary": "...",
+  "conversation_history": [{"type": "HumanMessage", "content": "..."}, ...],
+  "completeness_score": 85.0,
+  "last_user_response": "...",
+  "last_interviewer_utterance": "...",
+  "previous_topic": "market entry",
+  "topic_transition_text": "Let me move on to a different topic — pricing.",
+  "topic_confidence": {"pricing": 82.5, ...},
+  "topic_turn_counts": {"pricing": 3, ...},
+  "timestamp": 1234567890.0
+}
+```
+
+The researcher WebSocket (`/ws/researcher/{id}`) pushes full snapshots including the last 50 conversation history messages, topic confidence scores, and per-topic turn counts — enabling the Control Room dashboard's live transcription feed and coverage map.
+
+### Authentication
+
+Two modes:
+- **Production**: API key via `RESEARCHER_API_KEY` env var
+- **Development**: JWT tokens via username/password (default: researcher/researcher)
+
+Both modes accept `Authorization: Bearer <token>` headers and `?api_key=...` query parameters. Public endpoints (`/health`, `/docs`, `/openapi.json`, `/redoc`) skip auth.
+
+### CLI
+
+```bash
+# Start the API server
+python -m src.main --serve
+python -m src.main --serve --serve-port 9000
+
+# Existing CLI behavior preserved
+python -m src.main --topics A,B,C --time 15
+```
+
+### Interview Lifecycle via API
+
+```
+POST /api/interviews {"topics": [...], "time": 15}
+  → Launches run_interview_async() as asyncio.Task
+  → Returns {"interview_id": "abc123", "status": "running"}
+
+WebSocket /ws/researcher/abc123
+  → Receives state snapshots after each graph step
+
+POST /api/interviews/abc123/stop
+  → Calls stop_interview() → triggers generate_closing → generate_report
+
+POST /api/interviews/abc123/override-topic {"topic": "pricing"}
+  → Sets `_topic_override["__current__"]` → interviewer picks overridden topic next turn
+
+GET /api/reports/abc123
+  → Returns generated .md and .json reports
+```
+
+### Respondent Session (Phase 36)
+
+The respondent interface is a React single-page application served by Vite (`frontend/`). It connects to the backend via WebSocket and LiveKit for real-time voice interaction.
+
+```
+Respondent Browser (React SPA)
+  ├── HTTP: GET /interview/:id  → RespondentView page
+  ├── WebSocket: /ws/respondent/{id} → receives state snapshots
+  ├── LiveKit: room "respondent-{id}" → audio capture/playback
+  └── Components:
+      ├── MicPulse — SVG pulsing mic (idle/listening/speaking)
+      ├── TopicTransition — fade overlay on topic switch
+      ├── CoverageDigest — collapsible side panel with topic progress
+      └── ConnectionStatus — top-bar connection quality indicator
+```
+
+**Respondent WebSocket flow:**
+1. Page loads → `RespondentView` mounts → `useInterviewState` hook opens WebSocket to `/ws/respondent/{id}`
+2. Server sends initial `{"type": "connected"}` message
+3. After each graph step, `StateBroadcaster.broadcast_respondent()` pushes lightweight snapshots (same format as researcher snapshots, including `topic_transition_text`)
+4. `MicPulse` updates based on `last_interviewer_utterance` / `last_user_response` signals
+5. `TopicTransition` shows a full-screen overlay when `topic_transition_text` changes and `current_topic` differs from `previous_topic`
+6. Interview ends → show thank you screen
+
+### Researcher Control Room (Phase 37)
+
+The Control Room is a React page (`/researcher/:interviewId`) that gives researchers a real-time view of ongoing interviews. It connects via `/ws/researcher/{id}` and receives full state snapshots after each graph step.
+
+```
+Researcher Browser (React SPA)
+  ├── HTTP: GET /researcher/:interviewId → ControlRoom page
+  ├── WebSocket: /ws/researcher/{id} → receives full state snapshots
+  ├── Components:
+  │   ├── TopicCoverageMap — grid of topic tiles with status/confidence
+  │   ├── UrgencyHUD — circular SVG time gauge with urgency coloring
+  │   ├── CompletenessScore — animated signal strength bar (0-100)
+  │   ├── TranscriptionFeed — rolling conversation transcript
+  │   ├── InterviewControls — stop/override/report buttons
+  │   └── InterviewList — multi-interview sidebar with auto-refresh
+  └── Hook: useResearcherWS — WebSocket connection with auto-reconnect
+```
+
+**Control Room state flow:**
+1. Page loads → `useResearcherWS` opens WebSocket to `/ws/researcher/{id}`
+2. Server sends `{"type": "initial"}` then full snapshots after each graph step
+3. `TopicCoverageMap` renders one tile per topic with color-coded status badges
+4. `UrgencyHUD` updates circular gauge based on `time_elapsed_mins / time_allocated_mins`
+5. `TranscriptionFeed` renders last 50 messages from `conversation_history` in the snapshot
+6. Researcher can call `POST /api/interviews/{id}/override-topic` to force topic focus
 
 ---

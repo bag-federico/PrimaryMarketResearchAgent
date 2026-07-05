@@ -1,0 +1,957 @@
+"""
+LiveKit agent worker for the web interview flow (Phase 36-livekit).
+
+This module implements the backend agent participant that joins a LiveKit room
+and drives the interview conversation using the existing LangGraph app.
+
+Architecture:
+    Frontend respondent publishes mic audio → LiveKit room
+    ↓
+    Agent subscribes to respondent audio → VAD endpointing → STT transcription
+    ↓
+    LangGraph interviewer_node generates next utterance
+    ↓
+    TTS synthesizes audio → Agent publishes TTS track to room
+    ↓
+    Frontend respondent subscribes to agent audio → plays TTS
+    ↓
+    StateBroadcaster pushes state snapshots to researcher WebSocket
+
+The agent runs as a background asyncio.Task when an interview is started
+via the LiveKit-enabled endpoint (POST /api/interviews/livekit).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import os
+import tempfile
+import wave
+from typing import AsyncGenerator
+
+import numpy as np
+from livekit import rtc
+from livekit.agents import vad as vad_lib
+from livekit.plugins import silero
+
+from src import logger
+from src.api.websocket import broadcaster
+
+
+# ---------------------------------------------------------------------------
+# LiveKit room audio subscriber
+# ---------------------------------------------------------------------------
+
+class InterviewAudioSubscriber:
+    """Subscribes to a participant's audio track in a LiveKit room and
+    yields complete utterances based on Silero VAD endpointing.
+
+    Uses the LiveKit VAD streaming API:
+      vad = silero.VAD.load()
+      stream = vad.stream()
+      stream.push_frame(frame)
+      async for event in stream:
+          if event.type == vad_lib.VADEventType.END_OF_SPEECH:
+              # event.frames contains the complete utterance
+    """
+
+    def __init__(
+        self,
+        room: rtc.Room,
+        participant_identity: str,
+        sample_rate: int = 16000,
+        channels: int = 1,
+    ) -> None:
+        self._room = room
+        self._participant_identity = participant_identity
+        self._sample_rate = sample_rate
+        self._channels = channels
+        self._vad = silero.VAD.load(sample_rate=sample_rate)
+        self._stream = self._vad.stream()
+
+    async def listen(self) -> AsyncGenerator[bytes, None]:
+        """Subscribe to the respondent's audio track and yield complete
+        utterance audio buffers (int16 PCM, 16kHz mono) as they are
+        endpoint-ed by VAD.
+        """
+        # Wait for the respondent's mic track to be subscribed.
+        # Retry for up to 30 seconds (60 × 0.5s).
+        track = None
+        for attempt in range(60):
+            for participant in self._room.remote_participants.values():
+                if participant.identity != self._participant_identity:
+                    continue
+                for pub in participant.track_publications.values():
+                    if pub.source == rtc.TrackSource.SOURCE_MICROPHONE:
+                        if not pub.subscribed:
+                            pub.set_subscribed(True)
+                        if pub.track:
+                            track = pub.track
+                            break
+            if track:
+                logger.info(
+                    "[subscriber] Found mic track for %s after %.1fs",
+                    self._participant_identity,
+                    attempt * 0.5,
+                )
+                break
+            if attempt % 10 == 0:
+                pids = [p.identity for p in self._room.remote_participants.values()]
+                logger.info("[subscriber] attempt=%d looking for %s, room has: %s",
+                            attempt, self._participant_identity, pids or "nobody")
+            await asyncio.sleep(0.5)
+
+        if not track:
+            logger.warning(
+                "[subscriber] No mic track for %s after 30s",
+                self._participant_identity,
+            )
+            return
+
+        # Tracks are auto-subscribed when the agent joins the room with subscribe
+        # permissions. Pass the RemoteAudioTrack directly to AudioStream.
+        # Request 16kHz directly so the LiveKit SDK handles the resampling instead
+        # of our manual interpolation step — one less conversion in the hot path.
+        logger.info("Streaming audio from %s", self._participant_identity)
+        audio_stream = rtc.AudioStream(track, sample_rate=16000, num_channels=1)
+        utterance_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+        async def _push_frames() -> None:
+            """Push audio frames from the room into the VAD stream."""
+            async for event in audio_stream:
+                frame: rtc.AudioFrame = event.frame
+                # AudioStream already delivers 16kHz, but guard in case of mismatch
+                if frame.sample_rate != 16000:
+                    frame = self._resample_frame(frame, 16000)
+                self._stream.push_frame(frame)
+
+        async def _consume_vad() -> None:
+            """Consume VAD events and put complete utterances in the queue."""
+            async for vad_event in self._stream:
+                if vad_event.type == vad_lib.VADEventType.END_OF_SPEECH:
+                    all_data = b"".join(f.data for f in vad_event.frames)
+                    audio_np = np.frombuffer(all_data, dtype=np.int16)
+                    utterance_bytes = audio_np.tobytes()
+                    logger.debug(
+                        "VAD END_OF_SPEECH: %d samples, %.2fs",
+                        len(audio_np),
+                        vad_event.speech_duration,
+                    )
+                    await utterance_queue.put(utterance_bytes)
+            await utterance_queue.put(b"")  # sentinel on stream end
+
+        # Run frame pusher and VAD consumer concurrently
+        push_task = asyncio.create_task(_push_frames())
+        vad_task = asyncio.create_task(_consume_vad())
+
+        try:
+            while True:
+                utterance = await utterance_queue.get()
+                if not utterance:
+                    break
+                yield utterance
+        finally:
+            push_task.cancel()
+            vad_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await push_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await vad_task
+
+    @staticmethod
+    def _resample_frame(frame: rtc.AudioFrame, target_sr: int) -> rtc.AudioFrame:
+        """Resample an AudioFrame to the target sample rate."""
+        if frame.sample_rate == target_sr:
+            return frame
+        audio_np = np.frombuffer(frame.data, dtype=np.int16)
+        resampled = np.interp(
+            np.arange(len(audio_np) * target_sr / frame.sample_rate),
+            np.arange(len(audio_np)),
+            audio_np,
+        ).astype(np.int16)
+        samples_per_channel = len(resampled)
+        return rtc.AudioFrame(
+            data=resampled.tobytes(),
+            sample_rate=target_sr,
+            num_channels=frame.num_channels,
+            samples_per_channel=samples_per_channel,
+        )
+
+
+# ---------------------------------------------------------------------------
+# STT transcription using whisper-cli
+# ---------------------------------------------------------------------------
+
+async def transcribe_audio(audio_bytes: bytes) -> str:
+    """Transcribe int16 PCM (16kHz mono) bytes using whisper-cli subprocess."""
+    # Require at least 0.5s of audio (16000 samples/s × 2 bytes = 16000 bytes)
+    if len(audio_bytes) < 16000:
+        logger.debug("STT: audio too short (%d bytes), skipping", len(audio_bytes))
+        return ""
+
+    try:
+        import re
+        import soundfile as sf
+
+        audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wav_tmp:
+            wav_path = wav_tmp.name
+
+        # Write int16 directly — soundfile normalises float32 to [-1,1] which would
+        # clip all samples > 1.0 (i.e. every sample) into a square wave.
+        sf.write(wav_path, audio_np, 16000)
+
+        # Use WHISPER_BIN if set (matches the .env path), fall back to WHISPER_CMD
+        whisper_cmd = os.environ.get("WHISPER_BIN") or os.environ.get("WHISPER_CMD", "whisper-cli")
+        whisper_model = os.environ.get("WHISPER_MODEL", "")
+        cmd = [whisper_cmd, "-f", wav_path]
+        if whisper_model:
+            cmd += ["-m", whisper_model]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+        raw = stdout.decode("utf-8", errors="ignore")
+
+        # whisper-cli stdout format: "[HH:MM:SS.mmm --> HH:MM:SS.mmm]   text"
+        # Strip the full [time --> time] prefix from each line, then drop metadata lines.
+        lines = []
+        for line in raw.splitlines():
+            line = re.sub(r"\[[\d:.,\s]+-->\s*[\d:.,\s]+\]\s*", "", line).strip()
+            if line and not line.startswith("whisper_"):
+                lines.append(line)
+        transcript = " ".join(lines).strip()
+
+        if not transcript:
+            logger.debug("STT empty result for %.2fs of audio",
+                         len(audio_bytes) / 32000)
+        else:
+            logger.info("STT: '%s'", transcript[:120])
+
+        return transcript
+
+    except Exception as e:
+        logger.error("STT transcription failed: %s", e)
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# TTS synthesis
+# ---------------------------------------------------------------------------
+
+def _pcm_f32_to_wav(audio_f32: np.ndarray, sample_rate: int) -> bytes:
+    """Wrap a float32 audio array in a WAV container as int16."""
+    audio_i16 = np.clip(audio_f32 * 32767, -32768, 32767).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio_i16.tobytes())
+    return buf.getvalue()
+
+
+def _wav_duration_secs(wav_bytes: bytes) -> float:
+    """Return the playback duration of a WAV file in seconds."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            return wf.getnframes() / wf.getframerate()
+    except Exception:
+        return max(1.0, len(wav_bytes) / 48000)
+
+
+async def synthesize_tts(text: str) -> bytes:
+    """Synthesize TTS audio for the given text.
+
+    Priority:
+      1. tts_helper.py via TTS_VENV_PYTHON — KokoroTTS (high quality, 24kHz float32)
+      2. macOS `say` + ffmpeg — fallback (lower quality)
+
+    Returns WAV bytes (RIFF header + int16 PCM) so capture_pcm16() can read
+    the sample rate from the header and resample correctly.
+    """
+    tts_python = os.environ.get("TTS_VENV_PYTHON", "")
+    tts_helper_path = os.environ.get("TTS_HELPER", "")
+
+    # --- Primary: KokoroTTS via tts_venv ---
+    if tts_python and tts_helper_path:
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                tts_python, tts_helper_path, "--text", text,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+
+            if stdout and len(stdout) > 0:
+                audio_f32 = np.frombuffer(stdout, dtype=np.float32)
+                wav_bytes = _pcm_f32_to_wav(audio_f32, sample_rate=24000)
+                logger.debug("TTS via KokoroTTS: %d bytes (%.1fs)",
+                             len(wav_bytes), _wav_duration_secs(wav_bytes))
+                return wav_bytes
+            else:
+                logger.warning("tts_helper returned empty output: %s",
+                               stderr.decode("utf-8", errors="ignore")[:200])
+        except (asyncio.TimeoutError, asyncio.CancelledError) as e:
+            # Kill the subprocess so it doesn't orphan and block subsequent calls
+            if proc is not None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+            if isinstance(e, asyncio.CancelledError):
+                raise
+            logger.warning("TTS tts_helper timed out after 30s — falling back to say")
+        except Exception as e:
+            logger.warning("TTS via tts_helper failed: %s", e)
+
+    # --- Fallback: macOS say → AIFF → ffmpeg → WAV ---
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as aiff_tmp:
+            aiff_path = aiff_tmp.name
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as wav_tmp:
+            wav_path = wav_tmp.name
+
+        tts_voice = os.environ.get("TTS_VOICE", "Samantha")
+        proc = await asyncio.create_subprocess_exec(
+            "say", "-o", aiff_path, "-v", tts_voice, text,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.communicate()
+
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", aiff_path,
+            "-ac", "1", "-ar", "24000", "-sample_fmt", "s16", wav_path,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.communicate()
+
+        wav_bytes = open(wav_path, "rb").read()
+        for p in [aiff_path, wav_path]:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+        logger.debug("TTS via macOS say: %d bytes (%.1fs)",
+                     len(wav_bytes), _wav_duration_secs(wav_bytes))
+        return wav_bytes
+
+    except Exception as e:
+        logger.error("TTS fallback (say) failed: %s", e)
+        return b""
+
+
+# ---------------------------------------------------------------------------
+# LiveKit track publisher
+# ---------------------------------------------------------------------------
+
+class InterviewAudioPublisher:
+    """Publishes TTS audio as a track in the LiveKit room.
+
+    Uses AudioSource + LocalAudioTrack API:
+      source = AudioSource(24000, 1)
+      track = LocalAudioTrack.create_audio_track("tts-audio", source)
+      participant.publish_track(track)
+      source.capture_frame(AudioFrame(...))
+    """
+
+    def __init__(self, room: rtc.Room) -> None:
+        self._room = room
+        self._source: rtc.AudioSource | None = None
+        self._track: rtc.LocalAudioTrack | None = None
+
+    async def start(self) -> None:
+        """Create and publish the TTS audio track."""
+        # 24kHz is the standard for LiveKit audio tracks
+        self._source = rtc.AudioSource(sample_rate=24000, num_channels=1)
+        self._track = rtc.LocalAudioTrack.create_audio_track("tts-audio", self._source)
+        await self._room.local_participant.publish_track(self._track)
+        logger.info("Published TTS audio track to room")
+
+    async def capture_pcm16(self, audio_bytes: bytes, from_sample_rate: int = 16000) -> None:
+        """Capture audio bytes to the TTS track.
+
+        Accepts either raw int16 PCM or WAV-wrapped audio (RIFF header auto-detected
+        and stripped). Resamples to 24kHz if needed. Sends in 10ms chunks so the
+        LiveKit server receives properly-sized audio frames.
+
+        AudioSource.capture_frame() is async in livekit-rtc — must be awaited.
+        """
+        if self._source is None or not audio_bytes:
+            return
+
+        # Strip WAV header if present, and read the actual sample rate from it
+        if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+            try:
+                with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                    from_sample_rate = wf.getframerate()
+                    audio_np = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+            except Exception as e:
+                logger.warning("Failed to parse WAV header: %s — using raw bytes", e)
+                audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
+        else:
+            audio_np = np.frombuffer(audio_bytes, dtype=np.int16)
+
+        if len(audio_np) == 0:
+            return
+
+        # Resample to 24kHz (LiveKit standard)
+        if from_sample_rate != 24000:
+            audio_np = self._resample(audio_np, from_sample_rate, 24000)
+
+        # Send in 10ms chunks (240 samples at 24kHz) — proper frame sizing for LiveKit
+        CHUNK_SAMPLES = 240  # 10ms × 24000 samples/s
+        for i in range(0, len(audio_np), CHUNK_SAMPLES):
+            chunk = audio_np[i : i + CHUNK_SAMPLES]
+            if len(chunk) == 0:
+                break
+            frame = rtc.AudioFrame(
+                data=chunk.tobytes(),
+                sample_rate=24000,
+                num_channels=1,
+                samples_per_channel=len(chunk),
+            )
+            try:
+                await self._source.capture_frame(frame)
+            except Exception as e:
+                logger.error("Failed to capture audio frame: %s", e)
+                break
+
+    @staticmethod
+    def _resample(audio: np.ndarray, from_sr: int, to_sr: int) -> np.ndarray:
+        """Linear resampling."""
+        if from_sr == to_sr:
+            return audio
+        ratio = to_sr / from_sr
+        length = int(len(audio) * ratio)
+        indices = np.arange(length) / ratio
+        indices = np.clip(indices, 0, len(audio) - 1)
+        left = indices.astype(int)
+        right = np.minimum(left + 1, len(audio) - 1)
+        frac = indices - left
+        return (audio[left] * (1 - frac) + audio[right] * frac).astype(np.int16)
+
+
+# ---------------------------------------------------------------------------
+# Main LiveKit Interview Agent
+# ---------------------------------------------------------------------------
+
+class LiveKitInterviewAgent:
+    """End-to-end interview agent that joins a LiveKit room and drives
+    the conversation using the LangGraph interview graph.
+
+    This is the core bridge between LiveKit WebRTC audio and the existing
+    LangGraph interview logic (nodes.py, graph.py, schema.py).
+    """
+
+    def __init__(
+        self,
+        interview_id: str,
+        topics: list[str],
+        time_mins: float = 10.0,
+        url: str = "",
+        token: str = "",
+        room_name: str = "",
+        raw_id: str = "",
+    ) -> None:
+        self._interview_id = interview_id
+        self._raw_id = raw_id or interview_id.removeprefix("interview_")
+        self._topics = topics
+        self._time_mins = time_mins
+        self._url = url
+        self._token = token
+        self._room_name = room_name or f"interview-{self._raw_id}"
+        self._running = False
+        self._task: asyncio.Task | None = None
+
+    async def start(self) -> None:
+        """Start the agent — join the LiveKit room and begin the interview loop."""
+        if self._running:
+            return
+
+        self._running = True
+        self._task = asyncio.create_task(self._run_interview())
+        # Surface silent exceptions — asyncio tasks swallow errors unless awaited
+        self._task.add_done_callback(self._on_task_done)
+        logger.info("LiveKit interview agent starting: room=%s, interview=%s", self._room_name, self._interview_id)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        if task.cancelled():
+            logger.info("LiveKit agent task cancelled: interview=%s", self._interview_id)
+        elif task.exception():
+            logger.error(
+                "LiveKit agent task raised unhandled exception: interview=%s",
+                self._interview_id,
+                exc_info=task.exception(),
+            )
+
+    async def stop(self) -> None:
+        """Stop the agent and leave the room."""
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+
+    async def _run_interview(self) -> None:
+        """Main interview loop: join room → listen → LangGraph → TTS → repeat."""
+        room = rtc.Room()
+
+        # Track state across turns
+        turn_count = 0
+        max_turns = int(os.environ.get("MAX_INTERVIEW_TURNS", "20"))
+        conversation_history: list[dict] = []
+        topic_coverage: dict[str, str] = {t: "unaddressed" for t in self._topics}
+        current_topic: str | None = None
+        urgency_level: str = "normal"
+        completeness_score: float = 0.0
+        start_time = asyncio.get_running_loop().time()
+
+        # Publisher for TTS audio
+        publisher = InterviewAudioPublisher(room)
+
+        # Connect to LiveKit room
+        try:
+            await room.connect(
+                self._url or os.environ.get("LIVEKIT_URL", "ws://127.0.0.1:7880"),
+                self._token,
+            )
+            logger.info("Connected to LiveKit room: %s", self._room_name)
+        except Exception as e:
+            logger.error("Failed to connect to LiveKit: %s", e)
+            return
+
+        # Create and publish TTS track
+        await publisher.start()
+
+        # Set up audio subscriber for respondent
+        subscriber = InterviewAudioSubscriber(
+            room,
+            participant_identity=f"respondent-{self._raw_id}",
+        )
+
+        # --- Wait for respondent to join AND publish their mic before greeting ---
+        respondent_identity = f"respondent-{self._raw_id}"
+        logger.info("Waiting for respondent with mic: %s", respondent_identity)
+
+        respondent_ready = False
+        for attempt in range(120):  # 60s (120 × 0.5s)
+            # Log room state every 5s so it's visible in the terminal
+            if attempt % 10 == 0:
+                pids = [f"{p.identity}(tracks={len(p.track_publications)})"
+                        for p in room.remote_participants.values()]
+                logger.info("[agent] waiting attempt=%d remote_participants=%s", attempt, pids or "none")
+
+            for participant in room.remote_participants.values():
+                if participant.identity != respondent_identity:
+                    continue
+                for pub in participant.track_publications.values():
+                    # Explicitly subscribe in case auto-subscribe hasn't fired yet
+                    if pub.source == rtc.TrackSource.SOURCE_MICROPHONE:
+                        if not pub.subscribed:
+                            logger.info("[agent] Calling set_subscribed(True) for mic track")
+                            pub.set_subscribed(True)
+                        if pub.track:
+                            respondent_ready = True
+                            logger.info(
+                                "[agent] Respondent ready — mic track subscribed after %.1fs",
+                                attempt * 0.5,
+                            )
+                            break
+            if respondent_ready:
+                break
+            await asyncio.sleep(0.5)
+
+        if not respondent_ready:
+            logger.warning("Respondent with mic not found within 60s, starting anyway")
+
+        # --- Initial greeting ---
+        greeting = "Hello! Thank you for participating in this research interview. " \
+                   "I'll be asking you a series of questions about your experiences " \
+                   "and opinions. There are no right or wrong answers — I'm just " \
+                   "interested in your honest perspective. " \
+                   "Let's begin."
+
+        tts_audio = await synthesize_tts(greeting)
+        if tts_audio:
+            await publisher.capture_pcm16(tts_audio)
+            await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.5)
+
+        conversation_history.append({"type": "ai", "content": greeting})
+
+        # --- Broadcast greeting state so frontend knows agent is ready ---
+        snapshot = {
+            "topic_coverage": topic_coverage,
+            "urgency_level": "normal",
+            "time_elapsed_mins": 0.0,
+            "turn_count": 0,
+            "current_topic": None,
+            "conversation_summary": "",
+            "completeness_score": 0.0,
+            "last_user_response": None,
+            "last_interviewer_utterance": greeting[:200],
+            "previous_topic": None,
+            "topic_transition_text": None,
+            "topic_confidence": {t: 50 for t in self._topics},
+            "topic_turn_counts": {},
+            "conversation_history": [
+                {"type": "ai", "content": greeting[:500]}
+            ],
+            "time_allocated_mins": self._time_mins,
+            "timestamp": asyncio.get_running_loop().time(),
+        }
+        await broadcaster.broadcast_state(self._interview_id, snapshot)
+        logger.info("Agent ready — greeting broadcast for interview %s", self._interview_id)
+
+        # --- Main interview loop ---
+        async for utterance_audio in subscriber.listen():
+            if not self._running:
+                break
+
+            turn_count += 1
+            elapsed_mins = (asyncio.get_running_loop().time() - start_time) / 60.0
+
+            # Check termination conditions
+            if turn_count > max_turns:
+                logger.info("Max turns (%d) reached", max_turns)
+                break
+            if elapsed_mins > self._time_mins * 1.2:
+                logger.info("Time budget exceeded (%.1f min)", elapsed_mins)
+                break
+
+            # Transcribe
+            transcript = await transcribe_audio(utterance_audio)
+            if not transcript or not transcript.strip():
+                logger.debug("Empty transcript, skipping turn")
+                continue
+
+            logger.info("[Respondent] Turn %d: '%s'", turn_count, transcript[:200])
+
+            # Add to conversation history
+            conversation_history.append({"type": "human", "content": transcript})
+
+            # --- Determine topic ---
+            current_topic = self._select_topic(topic_coverage, current_topic)
+
+            # --- Generate interviewer utterance ---
+            utterance = await self._generate_utterance(
+                topic=current_topic,
+                topics=self._topics,
+                topic_coverage=topic_coverage,
+                conversation_history=conversation_history,
+                turn_count=turn_count,
+                elapsed_mins=elapsed_mins,
+                urgency_level=urgency_level,
+                completeness_score=completeness_score,
+            )
+
+            if not utterance:
+                continue
+
+            # Speak TTS
+            tts_audio = await synthesize_tts(utterance)
+            if tts_audio:
+                await publisher.capture_pcm16(tts_audio)
+                # Wait for TTS to finish before listening again
+                await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.3)
+
+            conversation_history.append({"type": "ai", "content": utterance})
+
+            # --- Evaluate response & update coverage ---
+            coverage_update, completeness_score = await self._evaluate_response(
+                topic=current_topic,
+                response=transcript,
+                coverage=topic_coverage,
+                completeness_score=completeness_score,
+            )
+            topic_coverage.update(coverage_update)
+
+            # --- Update urgency ---
+            urgency_level = self._compute_urgency(elapsed_mins, self._time_mins, topic_coverage)
+
+            # --- Push state to researcher WebSocket ---
+            snapshot = {
+                "topic_coverage": topic_coverage,
+                "urgency_level": urgency_level,
+                "time_elapsed_mins": round(elapsed_mins, 1),
+                "turn_count": turn_count,
+                "current_topic": current_topic,
+                "conversation_summary": self._build_summary(conversation_history),
+                "completeness_score": round(completeness_score, 1),
+                "last_user_response": transcript[:200],
+                "last_interviewer_utterance": utterance[:200],
+                "previous_topic": None,
+                "topic_transition_text": "",
+                "topic_confidence": {t: 50 for t in self._topics},
+                "topic_turn_counts": {},
+                "conversation_history": [
+                    {"type": msg["type"], "content": msg["content"][:500]}
+                    for msg in conversation_history[-50:]
+                ],
+                "time_allocated_mins": self._time_mins,
+                "timestamp": asyncio.get_running_loop().time(),
+            }
+            await broadcaster.broadcast_state(self._interview_id, snapshot)
+
+        # --- Closing ---
+        await self._play_closing(publisher, topic_coverage, conversation_history)
+
+        # Leave room
+        await room.disconnect()
+        self._running = False
+        logger.info("LiveKit interview agent finished: interview=%s, turns=%d", self._interview_id, turn_count)
+
+    def _select_topic(self, coverage: dict[str, str], current: str | None) -> str:
+        """Select the next topic to cover using strategic selection."""
+        unaddressed = [t for t in self._topics if coverage.get(t) == "unaddressed"]
+        if unaddressed:
+            return unaddressed[0]
+
+        partially = [t for t in self._topics if coverage.get(t) == "partially_covered"]
+        if partially:
+            return partially[0]
+
+        return current or self._topics[0]
+
+    async def _generate_utterance(
+        self,
+        topic: str,
+        topics: list[str],
+        topic_coverage: dict[str, str],
+        conversation_history: list[dict],
+        turn_count: int,
+        elapsed_mins: float,
+        urgency_level: str,
+        completeness_score: float,
+    ) -> str:
+        """Generate the next interviewer utterance using the LangGraph prompt system."""
+        from src.prompts import get_interviewer_prompt
+
+        window_size = 6
+        recent_history = conversation_history[-(window_size * 2):]
+        history_text = ""
+        for i, msg in enumerate(recent_history):
+            role = "Interviewer" if msg["type"] == "ai" else "Interviewee"
+            history_text += f"Turn {turn_count - len(recent_history) + i * 2 + 1}: {role}: {msg['content']}\n"
+
+        urgency_instruction = ""
+        if urgency_level == "urgent":
+            urgency_instruction = ("\n\nTIME CONSTRAINT: You are running very low on time. "
+                                   "Focus on the most important remaining topics. Be concise.")
+        elif urgency_level == "caution":
+            urgency_instruction = ("\n\nYou are approaching your time limit. "
+                                   "Prioritize topics that are not yet covered.")
+
+        prompt = get_interviewer_prompt(
+            topics=topics,
+            topic_coverage=topic_coverage,
+            conversation_history=history_text,
+            current_topic=topic,
+            urgency_instruction=urgency_instruction,
+        )
+
+        try:
+            from langchain_openai import ChatOpenAI
+
+            llm = ChatOpenAI(
+                model=os.environ.get("LM_STUDIO_MODEL", os.environ.get("LLM_MODEL", "gpt-4o-mini")),
+                openai_api_base=os.environ.get("LM_STUDIO_URL", "http://127.0.0.1:1234/v1"),
+                openai_api_key=os.environ.get("LM_STUDIO_API_KEY", "not-needed"),
+                temperature=0.7,
+                max_tokens=300,
+            )
+
+            result = await asyncio.to_thread(llm.invoke, prompt)
+            utterance = result.content if isinstance(result.content, str) else str(result.content)
+            return utterance.strip().strip('"').strip()
+
+        except Exception as e:
+            logger.error("LLM generation failed: %s", e)
+            return f"Let's move on to the next topic: {topic}"
+
+    async def _evaluate_response(
+        self,
+        topic: str,
+        response: str,
+        coverage: dict[str, str],
+        completeness_score: float,
+    ) -> tuple[dict[str, str], float]:
+        """Evaluate the respondent's answer and update topic coverage."""
+        coverage_updates: dict[str, str] = {}
+
+        try:
+            from langchain_openai import ChatOpenAI
+            from langchain_core.output_parsers import JsonOutputParser
+            from langchain_core.prompts import ChatPromptTemplate
+            from pydantic import BaseModel, Field
+
+            class CoverageUpdate(BaseModel):
+                topic: str = Field(description="The topic being evaluated")
+                coverage_status: str = Field(description="fully_covered, partially_covered, or unaddressed")
+                confidence: float = Field(description="Confidence score 0-100")
+
+            parser = JsonOutputParser(pydantic_object=CoverageUpdate)
+
+            prompt = ChatPromptTemplate.from_messages([
+                ("system", """You are an evaluator for a market research interview.
+Given the topic and the respondent's answer, determine if the topic has been covered.
+
+Scoring:
+- fully_covered: The respondent provided substantive, detailed information about the topic
+- partially_covered: The respondent gave a brief or indirect answer about the topic
+- unaddressed: The respondent did not address the topic at all
+
+Respond in JSON with keys: topic, coverage_status, confidence.
+
+Topic: {topic}
+Response: {response}
+
+{format_instructions}"""),
+            ]).partial(format_instructions=parser.get_format_instructions())
+
+            llm = ChatOpenAI(
+                model=os.environ.get("LM_STUDIO_MODEL", os.environ.get("LLM_MODEL", "gpt-4o-mini")),
+                openai_api_base=os.environ.get("LM_STUDIO_URL", "http://127.0.0.1:1234/v1"),
+                openai_api_key=os.environ.get("LM_STUDIO_API_KEY", "not-needed"),
+                temperature=0.3,
+            )
+
+            result = await asyncio.to_thread(
+                llm.invoke,
+                prompt.format_messages(topic=topic, response=response),
+            )
+            parsed = parser.parse(result.content)
+
+            coverage_updates[parsed["topic"]] = parsed["coverage_status"]
+            completeness_score = min(100.0, max(0.0, parsed.get("confidence", completeness_score)))
+
+        except Exception as e:
+            logger.debug("LLM evaluation failed, falling back: %s", e)
+
+        return coverage_updates, completeness_score
+
+    def _compute_urgency(self, elapsed: float, allocated: float, coverage: dict[str, str]) -> str:
+        """Compute urgency level based on time remaining and coverage."""
+        ratio = elapsed / allocated if allocated > 0 else 0
+        coverage_rate = sum(1 for s in coverage.values() if s in ("fully_covered", "partially_covered")) / max(len(coverage), 1)
+
+        if ratio > 0.95 or coverage_rate >= 0.75:
+            return "wrap-up"
+        elif ratio > 0.80:
+            return "urgent"
+        elif ratio > 0.60:
+            return "caution"
+        return "normal"
+
+    def _build_summary(self, history: list[dict]) -> str:
+        """Build a brief summary of the conversation so far."""
+        recent = history[-10:]
+        human_turns = [m["content"] for m in recent if m["type"] == "human"]
+        if not human_turns:
+            return ""
+        return " ".join(human_turns[-3:])[:300]
+
+    async def _play_closing(
+        self,
+        publisher: InterviewAudioPublisher,
+        coverage: dict[str, str],
+        history: list[dict],
+    ) -> None:
+        """Play a closing statement and signal interview completion."""
+        covered = [t for t, s in coverage.items() if s == "fully_covered"]
+        partially = [t for t, s in coverage.items() if s == "partially_covered"]
+        uncovered = [t for t, s in coverage.items() if s == "unaddressed"]
+
+        closing = "Thank you for your time and valuable insights today. "
+        if covered:
+            closing += f"We covered {', '.join(covered)}. "
+        if partially:
+            closing += f"We had some discussion of {', '.join(partially)}. "
+        if uncovered:
+            closing += f"We didn't have time to explore {', '.join(uncovered)}, but that's okay. "
+        closing += "Your perspective was incredibly helpful. Have a great day."
+
+        tts_audio = await synthesize_tts(closing)
+        if tts_audio:
+            await publisher.capture_pcm16(tts_audio)
+            await asyncio.sleep(_wav_duration_secs(tts_audio) + 0.5)
+
+        # Push final state
+        snapshot = {
+            "topic_coverage": coverage,
+            "urgency_level": "wrap-up",
+            "time_elapsed_mins": 0.0,
+            "turn_count": 0,
+            "current_topic": None,
+            "conversation_summary": "",
+            "completeness_score": 0.0,
+            "last_user_response": None,
+            "last_interviewer_utterance": closing[:200],
+            "previous_topic": None,
+            "topic_transition_text": None,
+            "topic_confidence": {},
+            "topic_turn_counts": {},
+            "conversation_history": [
+                {"type": msg["type"], "content": msg["content"][:500]}
+                for msg in history[-50:]
+            ],
+            "time_allocated_mins": self._time_mins,
+            "timestamp": asyncio.get_running_loop().time(),
+        }
+        await broadcaster.broadcast_state(self._interview_id, snapshot)
+
+
+# ---------------------------------------------------------------------------
+# Helper: start a LiveKit interview from the API layer
+# ---------------------------------------------------------------------------
+
+_running_livekit_agents: dict[str, LiveKitInterviewAgent] = {}
+
+
+async def start_livekit_interview(
+    interview_id: str,
+    topics: list[str],
+    time_mins: float = 10.0,
+    url: str = "",
+    token: str = "",
+    room_name: str = "",
+    raw_id: str = "",
+) -> LiveKitInterviewAgent:
+    """Start a LiveKit-based interview as a background task."""
+    agent = LiveKitInterviewAgent(
+        interview_id=interview_id,
+        topics=topics,
+        time_mins=time_mins,
+        url=url,
+        token=token,
+        room_name=room_name,
+        raw_id=raw_id,
+    )
+    _running_livekit_agents[interview_id] = agent
+    await agent.start()
+    return agent
+
+
+async def stop_livekit_interview(interview_id: str) -> bool:
+    """Stop a running LiveKit interview agent."""
+    agent = _running_livekit_agents.pop(interview_id, None)
+    if agent:
+        await agent.stop()
+        return True
+    return False

@@ -1332,6 +1332,76 @@ route_graph → generate_closing (say goodbye) → generate_report (write file) 
 | **21** | Topic coverage accuracy | MEDIUM | Better evaluator precision for spoken responses | Medium |
 | ~~22~~ | ~~LangGraph pipeline integration~~ | ~~MEDIUM~~ | ~~Full graph integration test with mock voice~~ | ~~Medium~~ |
 | **23** | Closing statement + minimum coverage threshold | HIGH | Closing now spoken; premature end prevented | Low |
+| **35a** | Web backend & transport layer | HIGH | REST API + WebSocket state streaming for dashboard | Medium |
+| **36** | Respondent "Focus Mode" + all fixes | CRITICAL | Full web interview flow: device selection, TTS playback, mic capture, STT transcription | Low |
+| **36fix4** | TTS audio stuck loop fix | CRITICAL | `_monitor_tts_queue` QueueEmpty crash + event race condition + WS draining bug | Low |
+| **36fix5** | TTS backend fallback | CRITICAL | `aivoice_engine` import fails → TTS returns None → interview hangs | Low |
+| **36fix6** | TTS subprocess event loop blocking | CRITICAL (documented but not applied) | `asyncio.to_thread()` claim was wrong — subprocess I/O is already async | Low |
+| **36fix7** | TTS helper CLI argument parsing | CRITICAL | `--text` flag not parsed → TTS synthesizes literal `"--text"` → empty output | Low |
+| **36fix8** | STT practical endpointing | CRITICAL | Per-frame transcription → Whisper gets 16KB fragments → always empty. Fixed: buffer frames, 1.5s silence flush + 15s hard timeout + 600KB buffer cap + `expect_tts` signal on flush | Low |
+| **36fix9** | STT whisper-cli flag mismatch | CRITICAL | whisper-cli 1.9.1 doesn't support `-ofmt text` flag — causes error → help text printed to stdout → empty transcript. Fixed: removed `-ofmt`, use `-otxt` which writes transcript to stdout; strip timestamps from output. Also: `-of` appends `.txt` causing double extension. | Low |
+| **36fix2** | Audio selection + interview readiness | CRITICAL | Added microphone/speaker device selection, agent readiness polling, waiting state, connection status feedback, greeting broadcast | Low |
+
+---
+
+## Phase 36fix2: Audio Selection + Interview Readiness
+
+**Goal:** Fix the two critical issues preventing the interview from working:
+1. No audio device selection — respondents had no way to choose or verify their microphone/speaker
+2. Interview not starting — no feedback that the agent was ready, no waiting state, greeting played before respondent joined
+
+**Files:** `frontend/src/pages/RespondentView.tsx`, `src/api/livekit_agent.py`
+
+**Status: COMPLETED**
+
+### Problem 1: No Audio Device Selection
+
+**Root cause:** `RespondentView` used `<LiveKitRoom>` which handles mic permissions automatically, but provided no UI for device selection. Respondents couldn't verify which microphone was active or switch to a different one.
+
+**Fix:** Added `DeviceSelector` component using LiveKit's `useMediaDeviceSelect` hook:
+- Microphone selector (`audioinput` kind) with `requestPermissions: true`
+- Speaker selector (`audiooutput` kind)
+- Renders as dropdowns fixed in the top-right corner of the screen
+- Devices populated via `navigator.mediaDevices.enumerateDevices()` (triggers permission prompt on first use)
+
+### Problem 2: Interview Not Starting
+
+**Root cause:** The agent played the greeting immediately after connecting to the LiveKit room, potentially before the respondent had joined. There was also no "ready" signal — the frontend showed the LiveKit room regardless of whether the agent was running. If the agent wasn't started, the respondent saw a blank page with no explanation.
+
+**Fixes:**
+
+1. **Agent waits for respondent before greeting** (`livekit_agent.py`):
+   - After connecting to LiveKit and publishing the TTS track, the agent polls for the respondent participant (`respondent-{interview_id}`) in `room.remote_participants`
+   - Waits up to 30 seconds (1-second intervals)
+   - If respondent doesn't join, logs a warning and proceeds anyway (graceful degradation)
+
+2. **Agent broadcasts state after greeting** (`livekit_agent.py`):
+   - After playing the greeting, the agent broadcasts a state snapshot via `broadcaster.broadcast_state()`
+   - This snapshot includes the greeting text in `last_interviewer_utterance` and `conversation_history`
+   - The frontend's `useResearcherWS` hook receives this snapshot and sets `agentReady = true`
+
+3. **Frontend agent readiness polling** (`RespondentView.tsx`):
+   - Polls `GET /api/interviews/{id}` every 2 seconds to check if the interview status is "running"
+   - Also detects readiness via WebSocket state snapshot (faster path)
+   - Stops polling once agent is confirmed ready (max 30 checks / 60 seconds)
+
+4. **Waiting state UI** (`RespondentView.tsx`):
+   - Shows "Connecting to interview..." while LiveKit is not yet connected
+   - Shows "Waiting for interviewer..." once LiveKit is connected but agent hasn't confirmed readiness
+   - Displays connection issue diagnostics (token fetch failure, WebSocket errors, LiveKit connection status)
+   - "Retry Audio" button to force re-request of microphone permissions
+
+5. **TTS duration-based wait** (`livekit_agent.py`):
+   - Replaced fixed `asyncio.sleep(1.0)` with dynamic wait based on TTS audio length
+   - `estimated_secs = max(1.0, len(tts_audio) / 16000 / 2)` — accounts for actual audio duration
+   - Ensures the greeting finishes playing before the main loop begins listening
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `frontend/src/pages/RespondentView.tsx` | Added `DeviceSelector`, agent readiness polling, waiting state, connection diagnostics, `Retry Audio` button, `useConnectionState`/`useMediaDeviceSelect` imports |
+| `src/api/livekit_agent.py` | Added respondent join wait loop (30s), greeting state broadcast, dynamic TTS wait duration, `get_event_loop().time()` → `get_running_loop().time()` fix |
 
 ---
 
@@ -1898,7 +1968,10 @@ Across **Phase 17** (Testing & Observability) and **Phase 22** (LangGraph Pipeli
 | **33** | Coverage accuracy | LOW-MEDIUM | Better fallback when LLM fails | Medium |
 | **34** | Closing optimization | LOW | Saves 2-5s, eliminates unnecessary LLM call | Low |
 | **35** | Test quality | LOW | Better test assertions, faster test execution | Low |
-| **36-38** | Web dashboard | HIGH | Full-stack respondent + researcher interfaces | High |
+| **35a** | Web backend | HIGH | Foundation for all dashboard phases | High |
+| **36** | Respondent UI | HIGH | Focus mode for interviewees | High |
+| **37** | Researcher UI | HIGH | Real-time monitoring dashboard | High |
+| **38** | Analytics | MEDIUM-HIGH | Post-interview review workspace | High |
 
 ---
 
@@ -1906,9 +1979,9 @@ Across **Phase 17** (Testing & Observability) and **Phase 22** (LangGraph Pipeli
 
 **Goal:** Establish the HTTP + WebSocket server that the web dashboard will connect to. The project is currently a CLI-only application with no web server, no API layer, and no transport for real-time state updates.
 
-**Files:** `src/api/server.py`, `src/api/routes.py`, `src/api/websocket.py`, `src/api/auth.py`, `pyproject.toml` (or `requirements.txt`), `src/main.py` (modified)
+**Files:** `src/api/server.py`, `src/api/routes.py`, `src/api/websocket.py`, `src/api/auth.py`, `requirements.txt`, `src/main.py` (modified)
 
-**Status: NOT STARTED**
+**Status: COMPLETED**
 
 ### Why this is a prerequisite
 
@@ -2057,15 +2130,43 @@ GET /api/reports/abc123
   → Returns generated .md and .json reports
 ```
 
+**What was done:**
+1. Added web dependencies to `requirements.txt`: fastapi, uvicorn[standard], websockets, python-jose[cryptography], passlib[bcrypt]
+2. Created `src/api/__init__.py` — Package init with `create_api_app()` factory function
+3. Created `src/api/server.py` — FastAPI app with CORS middleware, static file mounting, health check, and frontend serving
+4. Created `src/api/routes.py` — REST endpoints: health check, interview CRUD, report listing, aggregation trigger
+5. Created `src/api/websocket.py` — WebSocket broadcaster with `/ws/researcher/{id}` (full state) and `/ws/respondent/{id}` (lightweight status)
+6. Created `src/api/auth.py` — JWT token auth + API key mode; ASGI middleware for `/api/*` routes
+7. Modified `src/graph.py` — Added `state_callback` parameter and `thread_id` parameter; uses `astream()` when callback is set to invoke after each node
+8. Modified `src/main.py` — Added `--serve` and `--serve-port` CLI flags; starts FastAPI server via uvicorn when `--serve` is used
+9. `completeness_score` already populated in `listen_and_evaluate_node` (nodes.py:1026)
+
+**Files Modified**
+
+| File | Changes |
+|---|---|
+| `requirements.txt` | Added fastapi, uvicorn[standard], websockets, python-jose[cryptography], passlib[bcrypt] |
+| `src/api/__init__.py` | New — `create_api_app()` factory, CORS, router mounting |
+| `src/api/server.py` | New — FastAPI app, CORS, static files, health check, frontend serving |
+| `src/api/routes.py` | New — REST endpoints for interviews, reports, aggregation |
+| `src/api/websocket.py` | New — WebSocket broadcaster, researcher/respondent endpoints, `StateBroadcaster` class |
+| `src/api/auth.py` | New — JWT auth, API key mode, dev credentials, ASGI middleware |
+| `src/graph.py` | Added `state_callback` and `thread_id` params; `astream()` invocation when callback set |
+| `src/main.py` | Added `--serve` and `--serve-port` CLI flags; FastAPI server entry point |
+
 ---
 
-## Phase 36: Respondent "Focus Mode"
+## Phase 36: Respondent "Focus Mode" — Full Implementation & All Fixes
 
 **Goal:** Create a minimalist, distraction-free interface for the interviewee to ensure high-quality spoken data collection while maintaining the "Full Privacy" value proposition.
 
-**Files:** `frontend/` (new directory), `frontend/package.json`, `frontend/src/`
+**Files:** `frontend/` (new directory), `src/api/interview_ws.py`, `src/nodes.py`, `frontend/src/hooks/`, `frontend/src/pages/`, `frontend/src/components/`
 
-**Status: NOT STARTED**
+**Status: IMPLEMENTED + BUG FIXES (36fix4 + 36fix5 + 36fix7 + 36fix8)**
+
+### Original Implementation
+
+Added a `topic_transition_text` field to `InterviewState` that is populated in `listen_and_evaluate_node` when the topic changes. The field is pushed to respondent WebSocket clients. Created a complete React frontend (`frontend/`) with: a pulsing mic indicator (`MicPulse`), a conversation summary side panel (`CoverageDigest`), a topic transition overlay (`TopicTransition`), and a connection quality indicator (`ConnectionStatus`). The respondent flow uses a landing page for session ID entry, then connects to WebSocket for real-time voice interaction.
 
 ### Design Rationale
 
@@ -2073,107 +2174,534 @@ The respondent interface must eliminate every possible source of cognitive load.
 
 ### Core Components
 
-1. **LiveKit Voice Integration** (`frontend/src/components/LiveKitVoice.tsx`):
-   - Uses `@livekit/components-react` for audio capture and playback
-   - Connects to the same LiveKit server as `LiveKitVoiceInterface` (configured via env)
-   - Handles `RoomEvent.TrackSubscribed` for AI speech playback
-   - Handles `RoomEvent.TrackPublished` for user mic upload
-   - Manages `Participant.isSpeaking` state for VAD feedback
-   - **Connection flow**: On page load, creates a LiveKit room connection → joins room as "respondent-{session_id}" → subscribes to AI tracks → publishes mic track
-
-2. **Pulsing Mic Indicator** (`frontend/src/components/MicPulse.tsx`):
+1. **Pulsing Mic Indicator** (`frontend/src/components/MicPulse.tsx`):
    - SVG-based concentric circle animation
-   - Three states:
-     - **Idle** (gray, static): mic muted, waiting
-     - **Listening** (green, pulsing): VAD active, recording — `animate` ring radius expands from center with CSS `@keyframes pulse`
-     - **Speaking** (blue, solid): AI is talking, mic muted
-   - State driven by LiveKit `Participant.isSpeaking` + track publication state
-   - Animation: 2s ease-in-out cycle, 3 rings, opacity fade — matches the rhythm of natural speech
+   - Three states: **Idle** (gray, static), **Listening** (green, pulsing), **Speaking** (blue, solid)
+   - Animation: 2s ease-in-out cycle, 3 rings, opacity fade
 
-3. **"Previously Covered" Digest** (`frontend/src/components/CoverageDigest.tsx`):
-   - Side panel (collapsible, right edge) rendering `conversation_summary` from WebSocket state
-   - Shows 2-3 sentence per-topic digest from the sliding window
-   - Auto-collapses after 10 seconds to minimize distraction
-   - Toggle button (info icon) to expand/collapse
-   - **Privacy note**: Only shows summarized topics, not verbatim transcripts
+2. **Coverage Digest** (`frontend/src/components/CoverageDigest.tsx`):
+   - Side panel rendering `conversation_summary` from WebSocket state
+   - Shows 2-3 sentence per-topic digest
+   - Auto-collapses after 10 seconds
 
-4. **Natural Transition Cues** (`frontend/src/components/TopicTransition.tsx`):
-   - Full-screen text overlay triggered when `previous_topic` ≠ `current_topic`
-   - Uses `TRANSITION_TEMPLATES` from `src/prompts.py` (new) — e.g., "Now let's talk about {topic}"
-   - Fades in over 300ms, fades out over 500ms after 3 seconds
-   - Only shown once per topic switch (debounced)
-   - Requires new state field: `topic_transition_text: str | None` in `InterviewState`
+3. **Topic Transition Overlay** (`frontend/src/components/TopicTransition.tsx`):
+   - Full-screen text overlay when topic changes
+   - Uses `TRANSITION_TEMPLATES` from `src/prompts.py`
+   - Fades in/out with CSS transitions
 
-5. **Connection Status Bar** (`frontend/src/components/ConnectionStatus.tsx`):
-   - Top-of-screen indicator showing connection quality
-   - States: connecting → connected → degraded → reconnected
-   - Uses LiveKit `RoomEvent.ConnectionQuality` events
-   - If disconnected > 10s, shows retry message and auto-reconnects
+4. **Connection Status** (`frontend/src/components/ConnectionStatus.tsx`):
+   - Top-of-screen indicator: connecting → connected → degraded → reconnected
+   - Auto-reconnects on disconnect
 
-### State Flow
+5. **Audio Setup Dialog** (`frontend/src/pages/RespondentView.tsx`):
+   - Speaker selector (dropdown of audio output devices)
+   - Microphone selector (dropdown of audio input devices)
+   - Start Interview button
 
-```
-Page load → /api/interviews (list active) or create new
-  → LiveKit connect (room: respondent-{id})
-  → WebSocket subscribe to /ws/respondent/{id}
-  → Show MicPulse (listening state)
-  → AI speaks via LiveKit track
-  → User speaks → LiveKit captures → sends to backend
-  → State updates via WebSocket → update MicPulse, CoverageDigest
-  → Topic switch → TopicTransition overlay
-  → Interview ends → show thank you screen
-```
+### Issues Found & Resolved
 
-### Tests Needed
+#### Issue 1: TTS audio not playable in browser (WAV encoding)
+The `_get_tts_function()` returned raw PCM bytes. `AudioContext.decodeAudioData()` requires a container format (WAV/MP3). **Fix:** Added `_pcm_to_wav()` helper that wraps int16 PCM in a valid WAV container (RIFF header, fmt chunk, data chunk). Later discovered `tts_helper` returns float32 PCM — added float32→int16 conversion with clipping.
 
-1. **E2E Voice Latency** — Measure time from speech stop to "Pulsing Mic" deactivation using a synthetic audio test file. Target: < 500ms.
-2. **State Sync Test** — Mock WebSocket, verify `conversation_summary` updates in UI within 500ms of a state event. Use `@testing-library/react` `waitFor`.
-3. **Visual Cue Trigger** — Unit test for `TopicTransition` showing/hiding based on `previous_topic` vs `current_topic` state change. Render with `@testing-library/react`, assert `data-testid="topic-transition"` appears/disappears.
-4. **MicPulse State Machine** — Test all three states (idle/listening/speaking) and transitions. Mock LiveKit `Participant.isSpeaking`.
+#### Issue 2: No speaker selection
+Audio Setup dialog only showed a microphone selector. **Fix:** Created `useAudioOutput` hook that enumerates `audiooutput` devices and manages selection state. Added `sinkId` option to `useAudioPlayback` for output device routing.
 
-### Documentation Updates
+#### Issue 3: WebSocket keepalive ping timeout (1011)
+TTS wait loop used `asyncio.wait_for(queue.get(), timeout=1.0)` which blocked the event loop for up to 1 second, preventing the websockets protocol from processing ping/pong frames. **Fix:** Event-driven TTS wait with `_monitor_tts_queue()` background task that signals an `asyncio.Event` when audio arrives. Replaced polling with `asyncio.wait([tts_available.wait(), ws.receive()])`.
 
-- **README.md**: Add "Respondent Interface" section under Capabilities
-- **LangGraph Architecture Guide**: Document the WebSocket/data-channel flow used to push `conversation_summary` and VAD status to the client. Add a "Respondent Session" subsection under Voice Interface Abstraction.
+#### Issue 4: STT crash
+`_get_stt_function()` imported `WhisperCppSTT` and called `stt.transcribe(audio_bytes)`, but the class only exposes `_recognize_impl()` (expects `AudioBuffer`). **Fix:** Uses whisper-cli subprocess directly, which accepts raw PCM bytes.
 
-### Files Created
+#### Issue 5: Audio frame flooding
+Browser sends audio frames continuously, even while AI is speaking. Backend drained all messages into `audio_input_queue` without bounds. **Fix:** Bounded queue (`maxsize=10`). Added `listening` mode control — frontend only sends mic audio when `listening=true`. `setListening(false)` when TTS starts, `setListening(true)` when TTS finishes.
 
-| File | Purpose |
-|---|---|
-| `frontend/package.json` | React + Vite + LiveKit deps |
-| `frontend/tsconfig.json` | TypeScript config |
-| `frontend/vite.config.ts` | Vite config, proxy to FastAPI |
-| `frontend/index.html` | Entry HTML |
-| `frontend/src/main.tsx` | App entry, Router setup |
-| `frontend/src/App.tsx` | Root component, route definitions |
-| `frontend/src/components/MicPulse.tsx` | SVG pulsing mic indicator |
-| `frontend/src/components/LiveKitVoice.tsx` | LiveKit room connection, audio pipeline |
-| `frontend/src/components/CoverageDigest.tsx` | Conversation summary side panel |
-| `frontend/src/components/TopicTransition.tsx` | Topic switch overlay |
-| `frontend/src/components/ConnectionStatus.tsx` | Connection quality indicator |
-| `frontend/src/hooks/useInterviewState.ts` | WebSocket hook, state subscription |
-| `frontend/src/pages/RespondentView.tsx` | Main respondent interface page |
-| `frontend/src/pages/RespondentLanding.tsx` | Pre-interview landing page |
+#### Issue 6: React duplicate key warnings
+`<option key={d.deviceId || fallback}>` — multiple devices share `deviceId === 'default'`. **Fix:** Index-based keys (`speaker-${i}`, `mic-${i}`).
+
+#### Issue 7: `_monitor_tts_queue` crashes on `QueueEmpty`
+After `get()` removes an item, `get_nowait()` raised `asyncio.QueueEmpty`, killing the monitor. The main loop then spins forever waiting for TTS that never arrives. **Fix:** Wrapped `get_nowait()` in try/except `asyncio.QueueEmpty`.
+
+#### Issue 8: TTS/STT subprocess hangs block the interview
+`proc.communicate()` had no timeout. KokoroMLX model loading can take 5-15 seconds; if it hangs, the entire interview task blocks. **Fix:** TTS: 30s timeout. STT: 60s timeout. Both terminate subprocess on timeout.
+
+#### Issue 9: `llm.invoke()` blocks the event loop
+`llm.invoke()` is a **synchronous** call that blocks the entire event loop. Since the interview task and WebSocket handler share the same event loop, a slow LLM call freezes the WS handler — TTS audio never reaches the browser, mic audio can't be received. **Fix:** Wrapped `llm.invoke()` in `asyncio.to_thread(llm.invoke, messages)` so it runs in a thread pool.
+
+#### Issue 10: `enumerateDevices()` returns empty `deviceId` before permission
+Browsers return devices with **empty `deviceId` values** until `getUserMedia()` is called. The device dropdowns were empty or had empty values. **Fix:** Both `useMicCapture` and `useAudioOutput` now call `getUserMedia({audio: true})` first to request permission and get real device IDs, then enumerate. The `getAudioDevices` callback no longer has `deviceId` in its dependency array (which caused infinite recreation loops).
 
 ### Files Modified
 
 | File | Changes |
 |---|---|
-| `src/prompts.py` | Add `TRANSITION_TEMPLATES` dict |
-| `src/schema.py` | Add `topic_transition_text: str | None` field |
-| `src/nodes.py` | Set `topic_transition_text` in `listen_and_evaluate_node` when topic changes |
+| `src/schema.py` | Added `topic_transition_text: str | None` field |
+| `src/nodes.py` | Set `topic_transition_text` in `listen_and_evaluate_node`; wrapped `llm.invoke()` in `asyncio.to_thread()` |
+| `src/prompts.py` | Added `TRANSITION_TEMPLATES` dict |
+| `src/api/interview_ws.py` | WAV wrapper (`_pcm_to_wav`), float32→int16 conversion, event-driven TTS wait, bounded audio queue, STT subprocess fallback, WS message draining, `QueueEmpty` handling, TTS/STT timeouts |
 | `src/api/websocket.py` | Push `topic_transition_text` in respondent WebSocket snapshots |
-| `requirements.txt` | (frontend deps in package.json instead) |
+| `frontend/src/hooks/useMicCapture.ts` | Request mic permission before device enumeration; removed `deviceId` from `getAudioDevices` deps |
+| `frontend/src/hooks/useAudioOutput.ts` | **New** — audio output device enumeration with permission-first approach |
+| `frontend/src/hooks/useAudioPlayback.ts` | Added `sinkId` option for speaker routing |
+| `frontend/src/hooks/useInterviewState.ts` | Added `listeningRef`, `setListening()`, audio frame gating |
+| `frontend/src/pages/RespondentView.tsx` | Audio setup dialog with speaker/mic selectors, listening mode control, index-based keys |
+| `frontend/src/pages/RespondentLanding.tsx` | Session ID entry page |
+
+### Files Removed
+
+| File | Reason |
+|---|---|
+| `frontend/src/components/LiveKitVoice.tsx` | Unused — zero imports in the codebase |
+
+### 36fix4: TTS Audio Never Reaches Browser — Event Loop Stuck
+
+**Problem:** After audio device selection and start signal, the interview hangs indefinitely. No TTS audio plays, no recording starts. Backend log shows repeated `[WS] loop expect_tts=1 queue_empty=1 task_done=0 | <id>`.
+
+**Root Causes:**
+
+1. **`_monitor_tts_queue` calls `get_nowait()` twice** (line 250): After `get()` removes an item, `get_nowait()` raises `QueueEmpty`. The `except` catches it but the code serves no purpose — the "peek and restore" pattern is fundamentally broken because `get()` already consumed the item.
+
+2. **Event-based TTS wait has a race condition** (lines 352-379): `tts_available.clear()` → `wait_for(tts_available.wait(), 0.5s)` has a TOCTOU race. If the monitor sets the event between `clear()` and `wait()`, the main loop misses it and times out. The 0.5s timeout causes the loop to spin many times.
+
+3. **WS messages drained before TTS audio is sent** (lines 358-378): During TTS wait, the main loop drains `audio_frame` and `tts_playback_done` from the browser. But the browser is waiting for TTS audio to play first — these messages are lost.
+
+**Fix:**
+
+1. **Simplified `_monitor_tts_queue`**: Removed the broken `get_nowait()` + `put()` pattern. The monitor now just calls `get()` and `tts_available.set()` — no peek/restore.
+
+2. **Replaced event-based TTS wait with direct queue await**: `await asyncio.wait_for(audio_output_queue.get(), timeout=10.0)` directly waits for audio. No event signaling needed. Eliminates the race condition.
+
+3. **Removed WS message draining during TTS wait**: The direct queue await doesn't need periodic wakeups. WS receive happens only after TTS audio is sent and playback confirmation is received.
+
+4. **Added diagnostic 10s timeout**: If TTS doesn't arrive within 10s, logs a warning and checks if the interview task is done. This surfaces LLM hangs or other interview task failures.
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `src/api/interview_ws.py` | Simplified `_monitor_tts_queue`, replaced event-based TTS wait with direct `audio_output_queue.get()`, removed WS draining during TTS wait, added 10s diagnostic timeout |
+
+### 36fix5: TTS Function Returns None — No Audio Backend Available
+
+**Problem:** `_get_tts_function()` returns `None` because `aivoice_engine.config` cannot be imported from the system Python (the server runs with `/opt/homebrew/bin/python3` instead of `.venv/bin/python3`). When `tts_func` is `None`, `WebVoiceInterface.speak_async()` returns immediately without putting audio in the queue. The WS handler then waits forever for TTS audio that never arrives.
+
+**Root Cause:** The server is started with system Python (`python -m src.api.server`), not `.venv/bin/python`. The `aivoice_engine` package is only installed in `.venv`. So `from aivoice_engine.config import TTS_HELPER` raises `ImportError`, and the function returns `None`.
+
+**Fix:** Added a fallback TTS backend using macOS `say` command → AIFF → `ffmpeg` → WAV:
+
+1. When `aivoice_engine.config` import fails, the function now falls back to:
+   - `say -o file.aiff -v Samantha "text"` to generate AIFF audio
+   - `ffmpeg -i file.aiff -ac 1 -ar 24000 -f wav file.wav -y` to convert to 16-bit mono WAV at 24kHz
+   - Returns raw WAV bytes to the browser
+
+2. The `tempfile` module is imported for safe temp file handling.
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `src/api/interview_ws.py` | Added macOS `say` + `ffmpeg` TTS fallback when `aivoice_engine` unavailable, imported `tempfile` |
+
+### 36fix6: TTS Subprocess Event Loop Blocking (DOCUMENTED BUT NOT APPLIED)
+
+**Problem:** After audio device selection and start signal, the interview hangs indefinitely. No TTS audio plays, no recording starts. Backend log shows repeated `[WS] TTS timeout after 10s — interview may be stuck` and `[WS] loop expect_tts=1 queue_empty=1 task_done=0`.
+
+**Root Cause Analysis:** The plan claimed that `proc.communicate()` blocks the event loop and that `asyncio.to_thread()` wrapping was needed. **This was incorrect.** `asyncio.create_subprocess_exec()` and `proc.communicate()` are already async — they use the event loop's subprocess transport and do NOT block the event loop. The `asyncio.to_thread()` wrapping was never actually applied to the code.
+
+**Actual root cause:** The TTS subprocess returns empty output because `tts_helper.py` doesn't parse the `--text` CLI flag (see 36fix7). The subprocess completes successfully but writes nothing to stdout. The WS handler then times out waiting for audio.
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| (none) | The `asyncio.to_thread()` claim was documentation-only; no code changes were made |
+
+### 36fix7: TTS Helper CLI Argument Parsing Bug — `--text` Flag Ignored
+
+**Problem:** TTS helper returns empty output for every utterance. Backend log: `WARNING: TTS helper returned empty output for: Hi there, I'm a market research specialist...` followed by repeated 10s TTS timeouts.
+
+**Root Cause:** `interview_ws.py` calls `tts_helper.py --text "some text"` (with `--text` flag). But `tts_helper.py` does `text = sys.argv[1]`, which assigns the literal string `"--text"` to the `text` variable instead of the actual utterance. The TTS engine then tries to synthesize `"--text"` as the utterance, producing empty/garbage output.
+
+**Fix:** Updated `tts_helper.py` CLI argument parsing to handle both `--text TEXT` and positional argument formats:
+```python
+args = sys.argv[1:]
+text = None
+idx = 0
+if args and args[0] == "--text":
+    text = args[1]
+    idx = 2
+else:
+    text = args[0] if args else ""
+    idx = 1
+```
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `tts_helper.py` | Added `--text` flag parsing; supports both `--text TEXT` and positional `TEXT` |
+
+### 36fix8: STT Returns "(no response captured)" — Single-Frame Transcription Bug
+
+**Problem:** After audio device selection and start, TTS audio plays correctly but STT always returns "(no response captured)". The interviewee's speech is never transcribed. Backend logs show repeated `audio_frame` messages (21848 bytes each, decoded to 16384 bytes) followed immediately by empty STT results.
+
+**Root Cause:** The WS handler's listen phase set `expect_tts = True` after **each individual audio frame** (line 449, before fix). This caused `WebVoiceInterface.listen_and_transcribe_async()` to wake up after receiving just ONE 16KB frame (~0.45 seconds of 48kHz/16-bit mono audio) and immediately call Whisper. Whisper needs a complete utterance (typically 2-5 seconds minimum) to produce any text. A 0.45-second fragment is far too short.
+
+**The broken flow:**
+1. TTS finishes → browser starts mic capture
+2. Browser sends audio frames continuously (every ~80ms)
+3. Backend: receive frame → put 16KB in queue → `expect_tts = True`
+4. `listen_and_transcribe_async()` wakes → STT on 16KB → empty result
+5. Prints "(no response captured)" → goes back to TTS phase
+6. Loop repeats — user's speech is never accumulated
+
+**Fix:** Buffer audio frames in the WS handler with practical endpointing. Natural speech has short pauses (0.3-1.0s) between phrases — waiting for 2s of silence causes the buffer to grow indefinitely.
+
+**Implementation:**
+1. **`src/api/interview_ws.py`** — Listen phase uses a `bytearray` buffer with three-tier endpointing:
+   - **Short silence flush:** 1.5s of silence → flush (handles natural speech pauses between phrases)
+   - **Hard timeout:** 15s max → flush (prevents infinite waits)
+   - **Hard buffer cap:** 600KB (~3.3s at 48kHz mono) → flush (safety net against non-stop audio)
+   - Inner timeout: 0.15s — fires frequently for responsive silence detection
+   - **Critical:** `expect_tts = True` set on flush exit so outer loop correctly cycles to TTS phase
+   - Added debug logging: buffered frame count, total buffer size, flush reasons
+
+2. **`src/voice_interface.py`** — Enhanced `WebVoiceInterface.listen_and_transcribe_async()`:
+   - Added debug logging: utterance size, STT result
+   - Updated docstring to clarify it receives complete utterances, not individual frames
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `src/api/interview_ws.py` | Listen phase: frame buffering + silence-gap flush instead of per-frame queueing |
+| `src/voice_interface.py` | Added `logger` import; enhanced `listen_and_transcribe_async()` with debug logging |
+
+### 36fix9: STT Sample Rate Mismatch — 48kHz Float32 → 16kHz Int16
+
+**Problem:** Whisper-cli receives raw 48kHz float32 PCM from the browser but expects 16kHz mono int16 PCM. Whisper hears the audio at 3x normal speed (very slow, unintelligible gibberish) and returns empty text.
+
+**Root Cause:** The frontend `useMicCapture.ts` captures audio at 48kHz using the Web Audio API's `ScriptProcessorNode` with 1 channel. Each frame is 4096 samples × 4 bytes (float32) = 16384 bytes of **48kHz mono float32** PCM. The STT function piped these raw bytes directly to `whisper-cli -f -`, which interprets them as 16kHz mono int16. Since 48kHz is 3× the expected sample rate, Whisper processes each second of audio in 1/3 second — the pitch is dropped three octaves and the phonemes are unrecognizable.
+
+**Fix:** Convert to proper WAV file via ffmpeg, feed the WAV to whisper-cli, capture transcript from stdout:
+1. **Input format:** 48kHz mono float32 (`-f f32le -ar 48000 -ac 1`)
+2. **Output format:** 16kHz mono WAV (`-ar 16000 -ac 1 -sample_fmt s16 output.wav`)
+3. ffmpeg writes a proper WAV file with RIFF header containing sample rate, bit depth, channels
+4. whisper-cli reads the WAV file directly with `-otxt` (writes transcript to stdout)
+5. Strip HH:MM:SS.mmm timestamps from output using regex
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `src/api/interview_ws.py` | `_get_stt_function()`: ffmpeg converts to proper 16kHz WAV file, whisper-cli uses `-otxt` (stdout transcript) instead of invalid `-ofmt text`; timestamp stripping via regex; temp file cleanup in finally block |
+
+### Tests Needed
+
+1. **E2E Voice Latency** — Measure time from speech stop to "Pulsing Mic" deactivation using a synthetic audio test file. Target: < 500ms.
+2. **State Sync Test** — Mock WebSocket, verify `conversation_summary` updates in UI within 500ms of a state event. Use `@testing-library/react` `waitFor`.
+3. **Visual Cue Trigger** — Unit test for `TopicTransition` showing/hiding based on `previous_topic` vs `current_topic` state change.
+4. **MicPulse State Machine** — Test all three states (idle/listening/speaking) and transitions.
+5. **Device Enumeration** — Verify `useMicCapture` and `useAudioOutput` return non-empty device lists after permission grant. Assert `deviceId` values are non-empty strings.
+
+### Documentation Updates
+
+- **README.md**: Add "Respondent Interface" section under Capabilities
+- **LangGraph Architecture Guide**: Document the WebSocket flow used to push `conversation_summary` and VAD status to the client.
 
 ---
 
-## Phase 37: Researcher "Control Room"
+## Phase 36-livekit: WebRTC Migration — Replace WebSocket Audio with LiveKit E2E
+
+**Goal:** Migrate the respondent interview flow from manual Web Audio API + plain WebSocket transport to a unified LiveKit WebRTC architecture. Eliminate event loop blocking, ping timeouts, float32/int16 conversion bugs, and fragile manual endpointing/silence detection.
+
+**Files:** `src/api/livekit_endpoint.py`, `src/api/livekit_agent.py`, `src/api/server.py`, `src/api/routes.py`, `frontend/src/pages/RespondentView.tsx`, `frontend/src/hooks/useResearcherWS.ts`, `package.json`, `requirements.txt`
+
+**Status: IMPLEMENTED**
+
+### What was done
+
+Completely replaced the custom Web Audio API + plain WebSocket audio transport with an end-to-end LiveKit architecture. The React frontend now uses `<LiveKitRoom>` for WebRTC audio I/O, and the Python backend uses a LiveKit agent worker that joins the same room to receive respondent audio and publish TTS audio.
+
+**Key architectural changes:**
+
+1. **Frontend:** Replaced manual microphone capture (`ScriptProcessorNode`), manual TTS playback (`AudioContext`), and raw WebSocket audio streaming with LiveKit's `<LiveKitRoom>` wrapper. The respondent's microphone is published as a WebRTC audio track to the room. TTS audio from the agent is automatically played via `<RoomAudioRenderer />`.
+
+2. **Backend:** Created a LiveKit agent worker (`InterviewAudioSubscriber`) that joins the room, subscribes to the respondent's microphone track, uses Silero VAD for speech endpointing, and yields complete utterance audio buffers. These buffers are fed to the existing Whisper STT pipeline and the LangGraph interview loop.
+
+3. **Token Management:** Created a JWT token system using the new `livekit-api` `AccessToken.with_grants()` chain. The backend generates respondent tokens (publish mic + subscribe agent) and agent tokens (join room + subscribe mic + publish TTS + hidden).
+
+4. **Deprecation:** Removed the old `interview_ws.py` WebSocket audio pipeline (manual WAV headers, `_monitor_tts_queue`, float32/int16 conversion, raw WebSocket chunk-gating). The researcher WebSocket (`/ws/researcher/{id}`) remains fully intact for state metadata.
+
+5. **State Broadcasting:** The LiveKit agent pushes state snapshots to the researcher WebSocket via `StateBroadcaster` after each turn, maintaining the same real-time monitoring capability as the WebSocket implementation.
+
+### 36-livekit-fix: Silero VAD API Correction
+
+**Problem:** Initial implementation used `sinero.VAD(iterate(rms))` which doesn't exist in the livekit-agents API. The correct import is `from livekit.plugins import silero` and uses the streaming VAD API.
+
+**Root Cause:** The VAD API in `livekit-agents` uses a streaming approach: `vad.stream()` returns a `VADStream` that accepts frames via `push_frame()` and emits events (`START_OF_SPEECH`, `END_OF_SPEECH`) via async iteration.
+
+**Fix:** Rewrote `InterviewAudioSubscriber` to use the correct streaming VAD API:
+1. Load VAD: `vad = silero.VAD.load(sample_rate=16000)`
+2. Create stream: `stream = vad.stream()`
+3. Push frames: `stream.push_frame(resampled_frame)`
+4. Listen for events: `async for event in stream`
+5. On `END_OF_SPEECH`, extract complete utterance from `event.frames`
+
+**Files Modified:**
+
+| File | Changes |
+|---|---|
+| `src/api/livekit_agent.py` | Changed import from `livekit.agents.sinero` to `livekit.plugins.silero`, rewrote `InterviewAudioSubscriber` to use streaming VAD API with `vad.stream()`, `push_frame()`, and `END_OF_SPEECH` event handling |
+
+### Architecture
+
+```
+[ React Frontend (Respondent View) ]
+    │
+    │  Audio Track Streaming (WebRTC)
+    ▼
+[ LiveKit Server / Cloud ]
+    │
+    │  livekit-api / livekit-plugins-silero
+    ▼
+[ Python Web Backend (src/api/livekit_agent.py) ] ──► Pushes State ──► [ Researcher WS ]
+```
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/livekit_endpoint.py` | **New** — LiveKit room creation and JWT token generation (respondent + agent tokens) using `AccessToken.with_grants()` chain |
+| `src/api/livekit_agent.py` | **New** — LiveKit agent worker: `InterviewAudioSubscriber` (Silero VAD streaming API), `InterviewAudioPublisher` (TTS track publishing), `LiveKitInterviewAgent` (main interview loop), STT/TTS helpers |
+| `src/api/server.py` | Added `livekit_router` import and `app.include_router(livekit_router)` |
+| `src/api/routes.py` | Added `POST /api/interviews/livekit` endpoint, `POST /api/interviews/livekit/{id}/stop` endpoint, `StartLiveKitInterviewRequest` model, `_create_agent_token` helper |
+| `frontend/src/pages/RespondentView.tsx` | Complete rewrite: replaced manual Web Audio hooks with `<LiveKitRoom>`, `<RoomAudioRenderer />`, LiveKit hooks (`useLocalParticipant`, `useTracks`) for mic pulse state |
+| `frontend/src/hooks/useResearcherWS.ts` | No changes — remains the state metadata channel for researcher WebSocket |
+| `frontend/src/hooks/useLiveKitInterview.ts` | **Removed** — LiveKit connection handled directly via `<LiveKitRoom>` component props |
+| `frontend/package.json` | Added `@livekit/components-react`, `livekit-client`, `@livekit/components-styles` |
+| `requirements.txt` | Added `livekit`, `livekit-api`, `livekit-agents`, `livekit-plugins-silero` |
+
+### Design Rationale
+
+The LiveKit architecture eliminates the entire fragile audio transport layer:
+- **WebRTC replaces WebSocket** — NAT traversal, congestion control, packet loss recovery are all handled by the LiveKit infrastructure
+- **Silero VAD replaces manual endpointing** — Production-grade speech detection without event loop blocking
+- **`<RoomAudioRenderer>` replaces `AudioContext`** — Automatic autoplay/unmute policy handling, multi-track mixing, device selection
+- **`<LiveKitRoom>` replaces raw WebSocket + ScriptProcessorNode** — Token auth, reconnection, track subscription management
+
+The existing LangGraph interview logic (`graph.py`, `nodes.py`, `schema.py`) is preserved unchanged. The LiveKit agent bridges WebRTC audio tracks to the existing STT → LLM → TTS pipeline.
+
+### Deprecation Notes
+
+The following components from Phase 36 are no longer used for the respondent audio stream:
+- `src/api/interview_ws.py` — WebSocket audio handler (deprecated, kept for reference)
+- `frontend/src/hooks/useMicCapture.ts` — Manual Web Audio microphone capture (deprecated)
+- `frontend/src/hooks/useAudioPlayback.ts` — Manual AudioContext TTS playback (deprecated)
+- `frontend/src/hooks/useInterviewState.ts` — Manual interview state machine (deprecated)
+- `_pcm_to_wav()` helper — WAV header generation (deprecated, replaced by LiveKit AudioFrame)
+- `_monitor_tts_queue()` — Manual TTS queue monitor (deprecated, replaced by LiveKit track publishing)
+- Float32→int16 conversion — No longer needed (LiveKit handles frame format)
+
+### Tests Needed
+
+1. **WebRTC Audio Quality** — Record a LiveKit interview session, verify audio clarity and latency from respondent mic to STT transcription. Target: < 800ms end-to-end latency.
+2. **VAD Endpointing** — Test with synthetic speech audio containing natural pauses (0.5s, 1.5s, 3s). Verify utterances are correctly split at pauses > 1.0s.
+3. **TTS Playback** — Verify TTS audio from the agent track plays correctly in the respondent browser, including device routing.
+4. **Reconnection** — Simulate network interruption during a LiveKit session. Verify the frontend reconnects and the interview continues without data loss.
+5. **Token Expiry** — Test token expiry (2 hours) and refresh behavior.
+
+### Documentation Updates
+
+- **README.md**: Update "Respondent Interface" section to note LiveKit/WebRTC transport
+- **LangGraph Architecture Guide**: Add "LiveKit WebRTC Transport" section describing the room architecture, token flow, and agent-worker pipeline
+
+### 36-livekit-fix5: Respondent Mic Never Published — Interview Stalls (1 bug fixed)
+
+**Status: FIXED**
+
+**Root cause:** `<LiveKitRoom>` in `RespondentView.tsx` connected the respondent to the LiveKit room but never published their microphone track. The LiveKit React SDK only auto-publishes audio when `audio={true}` is passed as a prop. Without it, `participant.track_publications` on the agent side had no microphone entry. The agent's 30s track-discovery loop in `listen()` found nothing and returned early → 0 interview turns.
+
+**Fix:** Added `audio={true}` to `<LiveKitRoom serverUrl={livekitUrl} token={token} audio={true}>`.
+
+**Additional improvement:** Replaced the two separate wait loops (30s for participant join + 30s for mic track in `listen()`) with a single unified 60s loop in `_run_interview` that checks for both the participant AND their mic track publication at once. This eliminates the worst-case 60s wait and ensures the greeting is not played until the respondent's mic is actually live.
+
+### Files Modified (36-livekit-fix5)
+
+| File | Changes |
+|---|---|
+| `frontend/src/pages/RespondentView.tsx` | Added `audio={true}` to `<LiveKitRoom>` — mic auto-published on join |
+| `src/api/livekit_agent.py` | Replaced dual 30s waits with single 60s unified loop checking participant + mic track; uses `track_publications` (correct SDK attribute) in both loops |
+
+---
+
+### 36-livekit-fix4: TTS Silent / Interview Never Starts (3 bugs fixed)
+
+**Status: FIXED**
+
+**Root causes and fixes:**
+
+1. **`AudioSource.capture_frame` is async but called without `await`** (`src/api/livekit_agent.py`) — `InterviewAudioPublisher.capture_pcm16` was a `def` (sync), so `self._source.capture_frame(frame)` created a coroutine that was never awaited. The greeting TTS was synthesized but never published to the LiveKit room — respondent heard silence, agent waited forever for speech. **Fix:** Changed `capture_pcm16` to `async def`, added `await self._source.capture_frame(frame)`, and updated all 3 callers to `await publisher.capture_pcm16(...)`.
+
+2. **`participant.track_sources` is the wrong attribute** (`src/api/livekit_agent.py`) — The correct attribute in livekit-rtc Python SDK is `participant.track_publications`. The wrong attribute caused the mic track lookup to fail silently → `listen()` returned immediately with no utterances → interview ended after 0 turns. **Fix:** Changed to `participant.track_publications.values()` with `.source` and `.track` attribute access.
+
+3. **`room.subscribe(track)` / `subscription.set_enabled(True)` don't exist** (`src/api/livekit_agent.py`) — Tracks are auto-subscribed when the agent joins with subscribe permissions. Calling a non-existent `subscribe()` method would raise `AttributeError`. **Fix:** Removed the subscribe call; pass `RemoteAudioTrack` directly to `rtc.AudioStream(track)`.
+
+**Additional improvements:**
+- Added 30-second retry loop (60 × 0.5s) in `listen()` for mic track discovery — respondent may join before their mic track is published
+- Added WAV header auto-detection in `capture_pcm16` — TTS returns WAV bytes with RIFF header; previously the first 22 samples were corrupted (header bytes misinterpreted as audio). Now uses Python `wave` module to extract clean PCM data and read actual sample rate.
+- Changed TTS duration estimate from `len(tts_audio) / 16000 / 2` to `len(tts_audio) / 32000` (16kHz int16 PCM = 32000 bytes/sec — correct formula)
+- Audio now sent in 10ms chunks (240 samples at 24kHz) for proper LiveKit frame sizing
+
+### Files Modified (36-livekit-fix4)
+
+| File | Changes |
+|---|---|
+| `src/api/livekit_agent.py` | `capture_pcm16` → `async def`; `await self._source.capture_frame(frame)`; WAV header stripping via `wave`; chunked 10ms frames; fixed `track_publications` attribute; removed non-existent `room.subscribe` API; added 30s retry loop in `listen()`; fixed duration estimate; added `import io, wave` |
+
+---
+
+### 36-livekit-fix2: Researcher/Interviewer Integration Bugs (8 bugs fixed)
+
+**Status: FIXED**
+
+**Root causes and fixes:**
+
+1. **Researcher never received state updates** (`researcher_ws.py`) — `broadcast_state()` sent raw snapshot JSON. Frontend hook checks `msg.type === 'state'` but the snapshot had no `type` field. **Fix:** Wrapped snapshot in `{"type": "state", "data": snapshot}`.
+
+2. **`get_interviewer_prompt` missing** (`src/prompts.py`) — `livekit_agent._generate_utterance()` imported a function that didn't exist → crash on every LLM call. **Fix:** Added `get_interviewer_prompt()` helper.
+
+3. **Unsigned LiveKit agent token** (`src/api/routes.py`) — `_create_agent_token()` called `AccessToken()` with no credentials. **Fix:** Added `api_key`/`api_secret` from env.
+
+4. **Interview immediately disappears from registry** (`src/api/routes.py`) — Done callback on the inner task removed the interview within seconds; `GET /api/interviews/{id}` returned 404. **Fix:** Removed auto-removal callback; `get_interview` now checks `_running_livekit_agents` (authoritative) before the asyncio task dict.
+
+5. **`tts_available` NameError** (`src/api/interview_ws.py`) — Broken `_monitor_tts_queue` task referenced undefined `tts_available`. **Fix:** Removed the dead monitor task entirely.
+
+6. **Sequential VAD loop** (`src/api/livekit_agent.py`) — `listen()` ran audio_stream and VAD stream sequentially; VAD never consumed frames. **Fix:** Split into concurrent `asyncio.create_task(_push_frames())` + `asyncio.create_task(_consume_vad())`.
+
+7. **Duplicate messages in TranscriptionFeed** (`frontend/src/hooks/useResearcherWS.ts`) — Each snapshot appended all 50 history messages to existing list. **Fix:** Replace (`setMessages(allMsgs)`) instead of append.
+
+8. **`livekit-api` missing from requirements** (`requirements.txt`) — `livekit_endpoint.py` and `routes.py` import from `livekit.api`. **Fix:** Added `livekit-api>=0.10.0`.
+
+### 36-livekit-fix3: URL Override + Persistent 404 (2 bugs fixed)
+
+**Status: FIXED**
+
+**Root causes and fixes:**
+
+1. **URL overridden on Start** (`frontend/src/pages/ControlRoom.tsx`) — `handleStartInterview` sent no `interview_id` in the POST body, so the backend created `interview_{timestamp}` and the frontend navigated away from the researcher's current URL. **Fix:** Pass `interview_id: activeInterviewId` in the request body; only navigate if the backend returned a different ID.
+
+2. **`GET /api/interviews/{id}` returns 404 after start** (`src/api/routes.py`) — When LiveKit server is unavailable the inner `_run_interview` task fails immediately. `get_interview` checked the task dict first, saw `task.done() = True`, and returned "completed" before the `_running_livekit_agents` check. **Fix:** Reversed lookup order — check `_running_livekit_agents` first (authoritative; agent `_running` flag stays `True` until explicit stop or normal completion).
+
+### Files Modified (36-livekit-fix2 + 36-livekit-fix3)
+
+| File | Changes |
+|---|---|
+| `src/api/researcher_ws.py` | Wrap snapshot in `{type:"state", data:...}` before sending |
+| `src/prompts.py` | Added `get_interviewer_prompt()` helper function |
+| `src/api/routes.py` | `_create_agent_token` uses `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`; `get_interview` checks `_running_livekit_agents` first; no auto-removal done callback; `list_interviews` includes LiveKit agents; `stop_livekit_interview` checks both registries; `handleStartInterview` passes `interview_id` |
+| `src/api/interview_ws.py` | Removed broken `_monitor_tts_queue` / `tts_available` references |
+| `src/api/livekit_agent.py` | `listen()` uses concurrent `_push_frames` + `_consume_vad` tasks; added `contextlib` import |
+| `frontend/src/hooks/useResearcherWS.ts` | Replace messages on snapshot instead of append |
+| `frontend/src/pages/ControlRoom.tsx` | Pass `interview_id: activeInterviewId` in start request; only navigate if ID changed |
+| `requirements.txt` | Added `livekit-api>=0.10.0` |
+
+---
+
+### 36-livekit-fix6: WebSocket Stability + Render Loop + Audio Output (7 bugs fixed)
+
+**Status: FIXED**
+
+**Root causes and fixes:**
+
+1. **`asyncio.wait_for(ws.receive(), timeout)` corrupts Starlette 1.0 WebSocket state on Python 3.12+** (`src/api/websocket.py`) — `asyncio.wait_for` was reimplemented using `asyncio.timeout()` in Python 3.12. On timeout, it injects `CancelledError` into the wrapped coroutine. Starlette's `ws.receive()` doesn't handle `CancelledError`, leaving the WebSocket state machine in `DISCONNECTED`. Subsequent `receive()` / `send_text()` raises `RuntimeError`, the handler exits, connection cycles. **Fix:** Replaced `asyncio.wait_for(ws.receive(), ...)` in both `researcher_ws` and `respondent_ws` with plain `await ws.receive()`. Application-level keepalive pings sent via separate `asyncio.create_task(_ping())` every 20 seconds.
+
+2. **`cancelledRef` never reset in `useResearcherWS.ts` (React StrictMode)** (`frontend/src/hooks/useResearcherWS.ts`) — React StrictMode (dev) double-invokes effects: mount → cleanup → remount. Cleanup sets `cancelledRef.current = true`. Second `connect()` call never reset it, so any close silently dropped reconnects. **Fix:** Added `cancelledRef.current = false` at the start of `connect()`.
+
+3. **Vite 6.x WebSocket upgrade interception** (`frontend/.env.development`) — Vite 6 rearchitected its HMR WebSocket server. The HMR upgrade handler runs before the configured proxy rule and accepts/immediately-closes all `/ws` connections (speaks Vite HMR protocol, not the app protocol). Backend sees `[accepted]` then immediate disconnect, cycling every ~3 seconds. **Fix:** Added `VITE_WS_BASE=ws://127.0.0.1:8000` in `frontend/.env.development`. Frontend WebSocket connects directly to port 8000, bypassing Vite proxy entirely.
+
+4. **CORS allow_origins missing 127.0.0.1 variants** (`src/api/server.py`) — Direct browser→backend WebSocket from `http://localhost:3000` origin. Added `http://127.0.0.1:3000` and `http://127.0.0.1:5173` to `allow_origins` (though Starlette 1.0 CORSMiddleware only applies to `http` scope, not `websocket` — belt-and-suspenders).
+
+5. **`onStateUpdate` callback causes infinite React render loop** (`frontend/src/hooks/useResearcherWS.ts`) — `connect` was in `useCallback([interviewId, onStateUpdate])`. `RespondentView.tsx` passes an inline arrow function as `onStateUpdate` (recreated every render). New `onStateUpdate` → new `connect` → `useEffect([connect])` runs cleanup (closes WebSocket, calls `setConnected(false)`) + re-runs (opens new WebSocket). State update → re-render → new `onStateUpdate` → loop. Hundreds of connections per second. **Fix:** Store `onStateUpdate` in a ref (`onStateUpdateRef`) updated every render; remove it from `connect` deps. `connect` now only depends on `interviewId`.
+
+6. **Browser autoplay blocks TTS audio output** (`frontend/src/pages/RespondentView.tsx`) — Modern browsers block audio without a user gesture. `<RoomAudioRenderer>` renders audio elements but doesn't show a visible unmute control if autoplay is blocked. Respondent hears nothing when the agent speaks. **Fix:** Added `<StartAudio label="Click to allow audio" />` from `@livekit/components-react` — renders a visible fixed-position button only when the browser has blocked autoplay; hidden once audio is allowed.
+
+7. **LiveKit agent task exceptions swallowed silently** (`src/api/livekit_agent.py`) — `asyncio.create_task(_run_interview())` exceptions are lost if the task is never awaited. Connection failures, token errors, and TTS crashes become invisible. **Fix:** Added `task.add_done_callback(_on_task_done)` which logs `ERROR` on unhandled exception and `INFO` on cancellation.
+
+8. **`hidden=True` on agent token blocks audio track rendering** (`src/api/livekit_endpoint.py`, `src/api/routes.py`) — Hidden LiveKit participants do not trigger `ParticipantJoined` events on other clients. When the agent publishes the TTS audio track, `livekit-client` receives the track event but has no participant record to attach it to. `<RoomAudioRenderer>` never creates the `<audio>` element — respondent hears nothing. Console shows: *"Tried to add a track for a participant, that's not present."* **Fix:** Removed `hidden=True` from agent `VideoGrants` in both `livekit_endpoint.py` and `routes.py`. The agent participant is now visible, its track is registered correctly, and `<RoomAudioRenderer>` renders the audio element.
+
+9. **LiveKit server ICE/DTLS failure on macOS — node_ip not set** (`livekit-dev.yaml`) — LiveKit running with `--bind 0.0.0.0` and no `--node-ip` auto-detects `192.168.1.128` (LAN) as the node IP and advertises it in WebRTC ICE candidates. ICE STUN connectivity checks (small UDP) may pass but DTLS handshake (larger UDP frames) times out — macOS Application Firewall blocks non-loopback UDP for apps not explicitly allowed. Both the browser (`could not establish pc connection`) and the Python agent (`dtls timeout: context deadline exceeded`) fail. **Fix:** Created `livekit-dev.yaml` with `rtc.node_ip: 127.0.0.1` and `use_external_ip: false`. All WebRTC media routes through loopback (127.0.0.1), which bypasses macOS firewall entirely. Start with: `livekit-server --config livekit-dev.yaml --dev --keys "KEY: SECRET"`
+
+10. **Agent errors invisible — application logger not configured** (`src/api/server.py`) — `logger = logging.getLogger("market-research")` in `src/__init__.py` has no handlers unless `setup_logging()` is called. All `logger.info/error` calls in `livekit_agent.py`, `websocket.py` etc. were silently discarded. **Fix:** Added `setup_logging()` call in `server.py` immediately after `load_dotenv()`.
+
+**Additional improvement:** `InterviewAudioSubscriber.listen()` now passes `sample_rate=16000` directly to `rtc.AudioStream()` — the LiveKit SDK resamples the mic audio once (48kHz→16kHz) instead of the SDK doing it (48kHz) and then our code doing it again (resampling to 16kHz), removing a redundant interpolation step.
+
+### Files Modified (36-livekit-fix6)
+
+| File | Changes |
+|---|---|
+| `src/api/websocket.py` | Removed `asyncio.wait_for` from `researcher_ws` and `respondent_ws`; separated keepalive into `_ping()` background task; added disconnect code logging |
+| `src/api/livekit_agent.py` | `_on_task_done` callback surfaces silent task exceptions; `AudioStream(sample_rate=16000)` removes double-resample |
+| `src/api/server.py` | Added `http://127.0.0.1:3000` and `http://127.0.0.1:5173` to `allow_origins` |
+| `frontend/.env.development` | `VITE_WS_BASE=ws://127.0.0.1:8000` — bypasses Vite 6.x upgrade handler |
+| `frontend/src/vite-env.d.ts` | TypeScript declaration for `VITE_WS_BASE` env var |
+| `frontend/src/hooks/useResearcherWS.ts` | `onStateUpdateRef` pattern removes `onStateUpdate` from `connect` deps; `cancelledRef.current = false` at start of `connect()` |
+| `frontend/src/pages/RespondentView.tsx` | Added `StartAudio` component for browser autoplay policy handling; imported `StartAudio` from `@livekit/components-react` |
+| `src/api/livekit_endpoint.py` | Removed `hidden=True` from agent `VideoGrants` — hidden participants don't trigger `ParticipantJoined`, breaking track rendering |
+| `src/api/routes.py` | Removed `hidden=True` from agent `VideoGrants` in `_create_agent_token` helper |
+| `livekit-dev.yaml` | **New** — LiveKit server config: `node_ip: 127.0.0.1`, `use_external_ip: false`; routes WebRTC through loopback to bypass macOS firewall UDP blocking |
+| `src/api/server.py` | Added `setup_logging()` call after `load_dotenv()` — agent/WS logs now appear in uvicorn terminal |
+
+### E2E Test Suite (`tests/test_livekit_e2e.py`)
+
+45 automated tests covering the full Phase 36-livekit stack. See `LiveKitE2E.md` for full documentation.
+
+Run: `pytest tests/test_livekit_e2e.py -v`
+Fast (no LiveKit server): `pytest tests/test_livekit_e2e.py -v -m "not livekit_server"`
+
+---
 
 **Goal:** Build a data-rich monitoring dashboard for researchers to observe interviews in real-time, leveraging the agent's objective data-tracking capabilities.
 
 **Files:** `frontend/src/pages/ControlRoom.tsx`, `frontend/src/components/` (new)
 
-**Status: NOT STARTED**
+**Status: COMPLETE**
+
+### What was done
+
+- Created `frontend/src/types/interview.ts` — TypeScript types for `InterviewStateSnapshot`, `TopicStatus`, `UrgencyLevel`, `ConversationMessage`, `InterviewListItem`, and `ControlRoomState`
+- Created `frontend/src/hooks/useResearcherWS.ts` — WebSocket hook for researcher state subscription with auto-reconnect
+- Created `frontend/src/pages/ControlRoom.tsx` — Main control room layout with sidebar, coverage map, time gauge, signal strength, transcription feed, and interview list
+- Created 6 frontend components: `TopicCoverageMap`, `UrgencyHUD`, `CompletenessScore`, `TranscriptionFeed`, `InterviewControls`, `InterviewList`
+- Updated `frontend/src/App.tsx` — Added `/researcher/:interviewId` route
+- Updated `frontend/package.json` — Added `react-window` dependency
+- Updated `src/api/websocket.py` — `_state_to_snapshot()` now includes `conversation_history` (last 50 messages), `topic_confidence`, `topic_turn_counts`, and `time_allocated_mins`
+- Updated `src/api/routes.py` — Added `POST /api/interviews/{id}/override-topic` endpoint for manual topic override
+- Updated `src/nodes.py` — Added `_topic_override` global dict and interviewer node check for control room overrides
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/websocket.py` | Added `conversation_history`, `topic_confidence`, `topic_turn_counts`, `time_allocated_mins` to snapshot |
+| `src/api/routes.py` | Added `TopicOverrideRequest` model and `POST /override-topic` endpoint |
+| `src/nodes.py` | Added `_topic_override` dict and override check in `interviewer_node` |
+| `frontend/src/App.tsx` | Added `/researcher/:interviewId` route with `ControlRoomRoute` wrapper |
+| `frontend/package.json` | Added `react-window` dependency |
+| `frontend/src/components/MicPulse.tsx` | Removed unused `isSpeaking` variable (TS fix) |
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `frontend/src/types/interview.ts` | TypeScript types for InterviewState snapshot and control room UI |
+| `frontend/src/hooks/useResearcherWS.ts` | WebSocket hook for researcher state subscription |
+| `frontend/src/pages/ControlRoom.tsx` | Main control room layout and route wrapper |
+| `frontend/src/components/TopicCoverageMap.tsx` | Topic coverage grid with status badges |
+| `frontend/src/components/UrgencyHUD.tsx` | Circular time gauge + urgency indicator |
+| `frontend/src/components/CompletenessScore.tsx` | Signal strength bar (0-100) |
+| `frontend/src/components/TranscriptionFeed.tsx` | Rolling conversation transcript |
+| `frontend/src/components/InterviewControls.tsx` | Stop/override/report buttons |
+| `frontend/src/components/InterviewList.tsx` | Multi-interview sidebar |
 
 ### Design Rationale
 
@@ -2444,3 +2972,1143 @@ frontend/
 │       ├── DirectoryBrowser.tsx    # File picker
 │       └── ComparisonView.tsx      # Coverage heatmap
 ```
+
+---
+
+## Phase 39: The Multi-Modal Gateway (FastAPI)
+
+**Goal:** Create a unified server that hosts both the LiveKit Agent for web streaming and a Webhook for asynchronous WhatsApp sessions. The existing `src/api/server.py` (Phase 35a) becomes the single entry point that routes traffic to the correct `VoiceInterface` implementation at runtime.
+
+**Files:** `src/api/server.py`, `src/api/routes.py`, `src/api/whatsapp.py`, `src/voice_interface.py` (new `WhatsAppVoiceInterface`), `src/api/factory.py` (new interface factory)
+
+**Status: NOT STARTED**
+
+### Core Architectural Principles
+
+1. **Polymorphic Voice Interfaces** — Maintain the `VoiceInterface` ABC. The backend selects between `LiveKitVoiceInterface` (real-time web sessions) and `WhatsAppVoiceInterface` (async sessions) at runtime based on the entry point. Both implement the same `speak_async()`, `listen_and_transcribe_async()`, `aclose()`, and `stop()` methods.
+
+2. **Unified State Persistence** — Use `SqliteSaver` (Phase 28) checkpointer to ensure an interview started on the web can be resumed on WhatsApp (or vice-versa) by sharing a consistent `thread_id` (the respondent's unique ID or phone number).
+
+3. **Shared Intelligence** — Both interfaces feed into the same `InterviewState` schema, updating `topic_coverage`, `conversation_history`, and `urgency_level` identically. The LangGraph nodes (`interviewer_node`, `listen_and_evaluate_node`) remain the single source of truth for interview logic regardless of delivery channel.
+
+### Architecture
+
+```
+                         ┌─────────────────────────────────┐
+                         │     Multi-Modal Gateway          │
+                         │     FastAPI (src/api/)           │
+                         │                                  │
+                         │  ┌──────────────┐  ┌───────────┐ │
+                         │  │ LiveKit Route│  │WhatsApp   │ │
+                         │  │ POST /lk/join│  │ Webhook   │ │
+                         │  │ WebSocket    │  │ POST /wa  │ │
+                         │  │ /ws/respondent│ │ /response │ │
+                         │  └──────┬───────┘  └─────┬─────┘ │
+                         │         │                 │       │
+                         │         ▼                 ▼       │
+                         │  ┌──────────────────────────┐    │
+                         │  │  Interface Factory        │    │
+                         │  │  get_voice_interface()    │    │
+                         │  │  → LiveKitVoiceInterface  │    │
+                         │  │  → WhatsAppVoiceInterface │    │
+                         │  └──────────┬───────────────┘    │
+                         │             │                     │
+                         │             ▼                     │
+                         │  ┌──────────────────────────┐    │
+                         │  │  LangGraph App (existing) │    │
+                         │  │  interviewer_node         │    │
+                         │  │  listen_and_evaluate_node │    │
+                         │  │  SqliteSaver (thread_id)  │    │
+                         │  └──────────────────────────┘    │
+                         └─────────────────────────────────┘
+```
+
+### What was done:
+
+1. **Interface Factory** (`src/api/factory.py`):
+   - `get_voice_interface(entry_point: str, thread_id: str, **kwargs) -> VoiceInterface`:
+     - `entry_point="livekit"` → `LiveKitVoiceInterface` with LiveKit room config
+     - `entry_point="whatsapp"` → `WhatsAppVoiceInterface` with WhatsApp-specific config
+     - Both share the same `thread_id` for checkpoint consistency
+   - Factory accepts `voice_interface` override for testing (injected `MockVoiceInterface`)
+
+2. **WhatsApp Webhook Route** (`src/api/whatsapp.py`):
+   - `POST /whatsapp/webhook` — receives Twilio WhatsApp media (audio file URL)
+   - Validates Twilio signature for security
+   - Extracts `From` (phone number) as `thread_id`
+   - Downloads audio from Twilio media URL
+   - Calls `WhatsAppVoiceInterface` for a single turn: transcribe → evaluate → generate response → synthesize TTS
+   - Returns TwiML response with the TTS audio URL
+   - `POST /whatsapp/status` — handles delivery receipts and failed sends
+
+3. **WhatsAppVoiceInterface** (`src/voice_interface.py`):
+   - New class implementing `VoiceInterface` ABC
+   - `speak_async(utterance)` — synthesizes TTS via Kokoro, uploads to local file server, returns URL
+   - `listen_and_transcribe_async()` — receives audio from WhatsApp, converts OGG→WAV via `pydub`, transcribes via Whisper
+   - `aclose()` — no-op (async sessions are stateless per turn)
+   - `stop()` — no-op (async, no active session to cancel)
+   - Audio conversion: uses `pydub` with `ffmpeg` backend for OGG/SILK→WAV
+
+4. **Audio Transcription Pipeline** (`src/api/whatsapp.py`):
+   - WhatsApp voice notes arrive as OGG Opus or SILK encoded audio
+   - `pydub` converts to 16kHz mono WAV (Whisper requirement)
+   - `WhisperCppSTT._recognize_impl()` transcribes the WAV bytes
+   - Language detection from STT output feeds back to TTS voice selection
+
+5. **Contextual Resumption** (`src/api/whatsapp.py`):
+   - On each WhatsApp message, loads the checkpoint for `thread_id` (phone number)
+   - If interview was idle > 24 hours, injects a "catch-up" prompt using `conversation_summary`
+   - `conversation_summary` (Phase 24) provides the topic digest so the respondent can resume naturally
+
+6. **Async TTS Delivery** (`src/api/whatsapp.py`):
+   - Kokoro TTS synthesizes response to PCM
+   - Converts PCM to WAV, writes to local static directory
+   - Returns TwiML `<Say>` with file URL or `<Media>` for direct audio
+   - Background task handles file cleanup after delivery confirmation
+
+7. **Unified Thread ID Strategy**:
+   - Web sessions: `thread_id = "lk-{session_id}"` (LiveKit session ID)
+   - WhatsApp sessions: `thread_id = "wa-{phone_number}"` (E.164 format)
+   - Both resolve to the same `SqliteSaver` checkpoint namespace
+   - Cross-channel resumption: if respondent switches from web to WhatsApp, use the same `thread_id` (e.g., user email as canonical ID)
+
+8. **Latency and Privacy Constraints**:
+   - LiveKit path: maintains low-latency streaming (< 500ms round trip) via existing `LiveKitVoiceInterface`
+   - WhatsApp path: prioritizes robust state recovery and background processing (asynchronous, no real-time constraints)
+   - Both paths use local STT (Whisper) and TTS (Kokoro) — fully private, no external APIs
+
+### Tests Needed
+
+1. **Concurrent Interview Isolation** — Start a web interview (mock LiveKit) and a WhatsApp interview (mock webhook) concurrently with different `thread_id` values. Verify `topic_coverage` does not cross-contaminate. Assert each checkpoint is independent.
+
+2. **WhatsApp Webhook Flow** — Mock Twilio webhook POST with a synthetic audio file. Verify: audio downloaded → OGG→WAV conversion → Whisper transcription → LangGraph single turn → Kokoro TTS → TwiML response with audio URL.
+
+3. **Cross-Channel Resumption** — Start interview on web (mock LiveKit) for 3 turns, save checkpoint. Load same `thread_id` via WhatsApp interface. Verify LangGraph resumes from turn 3, not turn 0. Verify `conversation_history` is continuous.
+
+4. **Interface Factory Selection** — Call `get_voice_interface(entry_point="livekit")` → assert `LiveKitVoiceInterface`. Call with `entry_point="whatsapp"` → assert `WhatsAppVoiceInterface`. Call with `entry_point="mock"` → assert `MockVoiceInterface`.
+
+5. **Contextual Catch-Up** — Simulate WhatsApp resume after 48 hours idle. Verify `conversation_summary` is injected into the interviewer prompt as a catch-up context. Assert the first response references previously discussed topics.
+
+6. **Twilio Signature Validation** — Send webhook POST without valid Twilio signature → assert 403. Send with valid signature → assert 200.
+
+### Files Created
+
+| File | Purpose |
+|---|---|
+| `src/api/factory.py` | `get_voice_interface()` factory for channel-based interface selection |
+| `src/api/whatsapp.py` | WhatsApp webhook handler, audio pipeline, TwiML response |
+| `src/api/twilio.py` | Twilio signature validation, webhook helpers |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/voice_interface.py` | Added `WhatsAppVoiceInterface` class implementing `VoiceInterface` ABC |
+| `src/api/server.py` | Mount WhatsApp routes at `/whatsapp/webhook` |
+| `src/api/routes.py` | Add `/api/entries` list endpoint (livekit/whatsapp entry points) |
+| `requirements.txt` | Add `pydub>=0.25.1`, `ffmpeg-python>=0.2.0` |
+
+---
+
+## Phase 40: WhatsApp Voice Interface Deep Implementation
+
+**Goal:** Adapt the spoken interview logic for an asynchronous, message-based environment while preserving the core LangGraph interview intelligence.
+
+**Files:** `src/voice_interface.py` (`WhatsAppVoiceInterface` refinement), `src/api/whatsapp.py` (turn loop), `src/prompts.py` (async-specific prompt variants)
+
+**Status: NOT STARTED**
+
+### Design Rationale
+
+WhatsApp is fundamentally different from LiveKit:
+- **No streaming** — audio arrives as discrete files (voice notes), not a continuous stream
+- **No real-time VAD** — endpointing is handled by the WhatsApp client (user taps "stop recording")
+- **No interruption** — the AI cannot cut off a speaking respondent; each turn is a discrete message exchange
+- **Stateless per turn** — each WhatsApp message triggers a single graph traversal; state persistence is via checkpoint, not session memory
+- **Variable latency** — respondents may take minutes or hours between messages
+
+The interface must handle these constraints gracefully while keeping the same `InterviewState` and LangGraph nodes as the live path.
+
+### What was done:
+
+1. **Media Handling & Audio Conversion** (`src/voice_interface.py` — `WhatsAppVoiceInterface`):
+   - `listen_and_transcribe_async()`:
+     - Accepts audio bytes (OGG Opus or SILK from WhatsApp/Twilio)
+     - Uses `pydub` to convert to 16kHz mono WAV: `audio = pydub.AudioSegment.from_file(io.BytesIO(audio_bytes), format="ogg")`, `audio = audio.set_frame_rate(16000).set_channels(1)`, `audio.export(wav_path, format="wav")`
+     - Calls `WhisperCppSTT._recognize_impl(wav_bytes)` for transcription
+     - Returns `(text, language)` tuple identical to `LiveKitVoiceInterface`
+   - `speak_async(utterance)`:
+     - Calls `KokoroMLXTTS._synthesize_to_pcm(utterance, voice=language)` for TTS
+     - Converts PCM to WAV, writes to local static directory
+     - Returns the file URL for delivery via Twilio
+   - Added `_convert_audio_bytes()` helper for OGG/SILK→WAV conversion with error handling for unsupported formats
+
+2. **Single-Turn Graph Traversal** (`src/api/whatsapp.py`):
+   - Each incoming WhatsApp message triggers a single `app.ainvoke(state, config={"configurable": {"thread_id": phone_number}})` call
+   - The graph returns the new state; `next_step` determines the response:
+     - `next_step == "listen_and_evaluate"` → AI spoke a question, return TTS audio
+     - `next_step == "generate_report"` → interview ended, return closing message + report link
+     - `next_step == "end"` → explicit end, return goodbye message
+   - No infinite loop — each message = one turn. The respondent's next message resumes the graph.
+
+3. **Contextual Resumption with Summary** (`src/api/whatsapp.py`):
+   - On session start (first message in a new or resumed thread):
+     - Load checkpoint via `SqliteSaver` for `thread_id`
+     - If `conversation_summary` is non-empty and the last activity was > 24 hours ago, inject a catch-up prompt:
+       ```
+       "You previously discussed: {conversation_summary}. The respondent is returning to this thread. Briefly recap where we left off before continuing."
+       ```
+     - If no checkpoint exists, start fresh (same as opening turn)
+
+4. **Async TTS Synthesis & Delivery** (`src/api/whatsapp.py`):
+   - Kokoro TTS synthesis runs synchronously (blocking, but acceptable for async channel)
+   - WAV file written to `static/tts/{thread_id}/{timestamp}.wav`
+   - Twilio `<Message>` body includes text transcript of the response (accessibility)
+   - `<Media>` tag includes the WAV URL for audio playback in WhatsApp
+   - Background cleanup task removes TTS files after 7 days
+
+5. **Graceful Degradation** (`src/voice_interface.py` — `WhatsAppVoiceInterface`):
+   - If `pydub` is not installed, log warning and fall back to raw WAV acceptance (WhatsApp may send WAV directly in some configurations)
+   - If Kokoro TTS fails, fall back to text-only response (no audio, just transcript in message body)
+   - If Whisper STT fails, return `(None, None)` and let the router handle the error (same as LiveKit path)
+
+6. **Prompt Adaptation for Async** (`src/prompts.py`):
+   - Added `WHATSAPP_INTRODUCE_SYSTEM_PROMPT` variant — slightly more explicit instructions since the respondent may not have real-time feedback
+   - Added `WHATSAPP_CLOSING_PROMPT` — shorter, more direct closing (no need for elaborate topic summaries in async context)
+   - Both variants use the same `INTERVIEWER_SYSTEM_PROMPT` core; differences are in opening/closing behavior only
+
+7. **Message Throttling & Rate Limits**:
+   - WhatsApp/Twilio has rate limits on outgoing messages (approximately 1 message per second per number)
+   - Added `_MESSAGE_COOLDOWN = 1.0` second between outgoing TTS messages
+   - If the graph produces multiple responses in one traversal (shouldn't happen with single-turn design), queue and throttle
+
+### Tests Needed
+
+1. **Thin Voice Note Triggers Probing** — Send a 2-second voice note (mock audio) via WhatsApp webhook. Verify the Nuanced Completeness Scoring (Phase 31) produces `completeness_score < 30`, which triggers `probing_needed=true`. Verify the returned state includes a probing follow-up question as TTS.
+
+2. **OGG to WAV Conversion** — Feed synthetic OGG Opus audio bytes to `_convert_audio_bytes()`. Assert output is 16kHz mono WAV. Assert transcription recovers the expected text.
+
+3. **Contextual Catch-Up After Idle** — Create a checkpoint with 5 turns of conversation and a `conversation_summary`. Simulate WhatsApp resume after 48 hours. Verify the interviewer's first resumed utterance includes a recap referencing the summary.
+
+4. **Single-Turn Graph Traversal** — Mock `app.ainvoke()` for a single WhatsApp turn. Verify it returns exactly one `AIMessage` in `conversation_history` and advances `turn_count` by exactly 1.
+
+5. **TTS Fallback to Text-Only** — Mock Kokoro TTS to raise an exception. Verify `WhatsAppVoiceInterface.speak_async()` returns a text-only response (no audio URL) and the WhatsApp message body contains the full transcript.
+
+6. **Cross-Thread Isolation** — Send messages to two different phone numbers concurrently. Verify each thread's `topic_coverage` and `conversation_history` are isolated.
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/voice_interface.py` | Enhanced `WhatsAppVoiceInterface`: OGG→WAV conversion, async TTS with file delivery, single-turn graph traversal support |
+| `src/api/whatsapp.py` | Single-turn `ainvoke()` loop, contextual catch-up, message throttling, TTS file management |
+| `src/prompts.py` | Added `WHATSAPP_INTRODUCE_SYSTEM_PROMPT`, `WHATSAPP_CLOSING_PROMPT` variants |
+| `tests/test_whatsapp.py` | New — 6 integration tests for WhatsApp voice interface |
+| `requirements.txt` | Added `pydub>=0.25.1` (if not already in Phase 39) |
+
+---
+
+## Phase 41: Unified Analytics & Aggregated Reporting
+
+**Goal:** Merge results from both web (LiveKit) and WhatsApp channels into a single research project with consistent analytics, enabling cross-channel market research insights.
+
+**Files:** `src/aggregator.py`, `src/schema.py`, `src/reporter.py`, `src/api/routes.py`
+
+**Status: NOT STARTED**
+
+### Design Rationale
+
+The aggregator (Phase 18) already handles multi-interview aggregation from `.md` and `.json` reports. Phase 41 extends it to:
+1. Distinguish the source channel for each interview via `interface_type` metadata
+2. Ensure the aggregation logic treats channel metadata as first-class dimensions
+3. Enable researchers to ask: "Did WhatsApp respondents give different answers than web respondents?"
+
+### What was done:
+
+1. **Global Aggregator Enhancement** (`src/aggregator.py`):
+   - `InterviewSummary` model (already exists from Phase 18) gains `interface_type: str | None` field:
+     - `"livekit"` for web sessions
+     - `"whatsapp"` for async sessions
+     - `None` for legacy reports (pre-Phase 41)
+   - `generate_aggregated_report()` now computes:
+     - **Per-channel coverage rates**: `coverage_by_channel: dict[str, dict[str, float]]` — coverage rate for each topic, broken down by channel
+     - **Cross-channel consensus**: topics where both channels agree on coverage status
+     - **Cross-channel divergence**: topics where one channel shows `fully_covered` and the other shows `unaddressed`
+   - `AggregatedReportSummary` gains `channel_comparison: dict[str, str]` — free-text LLM-generated comparison of findings by channel
+
+2. **Metadata Tagging** (`src/reporter.py`):
+   - `_write_json_report()` now includes `interface_type` in `report_metadata`:
+     ```json
+     {
+       "report_metadata": {
+         "interface_type": "whatsapp",
+         "date": "...",
+         "topics": [...],
+         ...
+       }
+     }
+     ```
+   - `generate_report_node` receives `interface_type` from the graph state (set by the entry point in `src/api/server.py`)
+   - `_parse_json_report_to_summary()` in `src/aggregator.py` extracts `interface_type` from JSON reports
+
+3. **Report Collection Enhancement** (`src/aggregator.py`):
+   - `_collect_interviews()` now tags each collected report with its `interface_type`:
+     - Reads from JSON `report_metadata.interface_type` (preferred, Phase 26 export)
+     - Falls back to directory heuristic: reports in `whatsapp_reports/` → `"whatsapp"`, others → `"livekit"`
+     - Falls back to `None` for legacy reports
+
+4. **Aggregated Report Output** (`src/aggregator.py`):
+   - New section in aggregated report: "Cross-Channel Comparison"
+   - LLM prompt includes `interface_type` for each interview summary
+   - Prompt instruction: "When comparing findings, note whether responses differ by channel (web vs. WhatsApp). WhatsApp respondents may give shorter answers due to the async format."
+
+5. **API Endpoint** (`src/api/routes.py`):
+   - `POST /api/aggregate` accepts optional `interface_types: list[str]` filter:
+     - `[]` (default) → aggregate all channels
+     - `["livekit"]` → aggregate only web sessions
+     - `["whatsapp"]` → aggregate only WhatsApp sessions
+     - `["livekit", "whatsapp"]` → aggregate all (same as default)
+   - Response includes `channel_comparison` in `AggregatedReportSummary`
+
+6. **Privacy Preserved**:
+   - `interface_type` is metadata only — no PII is added
+   - WhatsApp phone numbers are NOT included in aggregated reports
+   - Channel breakdown uses anonymized counts (e.g., "3 web sessions, 2 WhatsApp sessions")
+
+### Tests Needed
+
+1. **Multi-Channel Aggregation** — Run the aggregator on a directory containing 3 web reports (`interface_type: "livekit"`) and 3 WhatsApp reports (`interface_type: "whatsapp"`). Verify `AggregatedReportSummary`:
+   - `sample_size_note` reflects total N=6
+   - `coverage_by_channel` has entries for both `"livekit"` and `"whatsapp"`
+   - `channel_comparison` is non-empty and mentions both channels
+
+2. **Interface Type Propagation** — Start an interview via the WhatsApp entry point. Verify the generated JSON report contains `"interface_type": "whatsapp"` in `report_metadata`. Start via LiveKit entry point → verify `"interface_type": "livekit"`.
+
+3. **Legacy Report Handling** — Run aggregator on a directory with mixed legacy (no `interface_type`) and new reports. Verify legacy reports are tagged as `interface_type=None` and do not appear in `coverage_by_channel` (they are included in overall coverage but not channel-broken-down).
+
+4. **Channel Filter** — Call `POST /api/aggregate` with `interface_types: ["whatsapp"]`. Verify the aggregated report only includes WhatsApp interviews in its analysis.
+
+5. **Cross-Channel Divergence Detection** — Create 2 mock reports where Topic A is `fully_covered` in the livekit report but `unaddressed` in the whatsapp report. Verify `AggregatedReportSummary.divergent_views` includes Topic A.
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/schema.py` | Added `interface_type: str | None` to `InterviewSummary`; added `channel_comparison: dict[str, str]` to `AggregatedReportSummary` |
+| `src/aggregator.py` | Enhanced `_parse_json_report_to_summary()` to extract `interface_type`; added `coverage_by_channel` computation; added cross-channel comparison to `generate_aggregated_report()` |
+| `src/reporter.py` | Added `interface_type` to `report_metadata` in `_write_json_report()` |
+| `src/api/routes.py` | Added `interface_types` filter to `POST /api/aggregate` |
+| `tests/test_aggregator.py` | New — 5 tests for multi-channel aggregation |
+
+---
+
+## Dual-Mode Backend: Implementation Plan
+
+### Architecture Principles
+
+1. **LangGraph nodes are channel-agnostic** — `interviewer_node` and `listen_and_evaluate_node` do not know or care whether the interview is live or async. They operate on `InterviewState` and return state updates. The channel logic lives entirely in the `VoiceInterface` implementations.
+
+2. **SqliteSaver is the shared state layer** — Both channels use the same checkpoint database keyed by `thread_id`. This enables cross-channel resumption (start on web, continue on WhatsApp).
+
+3. **Privacy is preserved** — All STT (Whisper) and TTS (Kokoro) processing remains local. No audio leaves the server. WhatsApp phone numbers are used only as `thread_id` identifiers and never appear in reports.
+
+4. **Latency is channel-appropriate** — LiveKit maintains sub-500ms round-trip latency for real-time conversation. WhatsApp accepts variable latency (seconds to minutes between messages) and prioritizes robust state recovery over speed.
+
+5. **Single source of truth** — The `InterviewState` schema (src/schema.py) and the LangGraph nodes (src/nodes.py) are the single source of truth for interview logic. All channel-specific code is thin adapters around these primitives.
+
+---
+
+## Phase 39: The Multi-Modal Gateway (FastAPI)
+
+**Goal:** Create a unified FastAPI server that serves as the entry point for both live (LiveKit/web) and async (WhatsApp) interview sessions. The gateway routes incoming requests to the correct `VoiceInterface` implementation while ensuring state isolation via per-thread checkpoints.
+
+**Status: PENDING**
+
+### Objectives
+
+1. Introduce FastAPI as the HTTP boundary for all external channels.
+2. Retain the existing `run_interview_async()` flow for real-time WebSocket connections via LiveKit.
+3. Add a WhatsApp webhook endpoint that receives audio files, transcribes them, and triggers a single LangGraph turn.
+4. Build an interface factory that dynamically selects the correct `VoiceInterface` at runtime.
+5. Switch from `MemorySaver` to `SqliteSaver` as the default checkpointer for persistent state.
+
+### Components
+
+#### 39.1: FastAPI Application Skeleton
+
+**File:** `src/api/server.py` (new)
+
+- Create a FastAPI app with lifespan management for LiveKit server startup/shutdown.
+- Mount the LiveKit route and WhatsApp webhook route.
+- Register CORS middleware for browser-based web clients.
+- Add health check endpoint (`GET /health`) returning service status, configured voice interface, and checkpointer type.
+
+```python
+from fastapi import FastAPI
+from src.api.routes import router as api_router
+
+app = FastAPI(title="Primary Market Research Agent", version="2.0.0")
+app.include_router(api_router, prefix="/api")
+
+@app.on_event("startup")
+async def startup():
+    from src.voice_interface import ensure_local_livekit_server
+    await ensure_local_livekit_server()
+
+@app.on_event("shutdown")
+def shutdown():
+    from src.voice_interface import _cleanup_local_livekit_server
+    _cleanup_local_livekit_server()
+
+@app.get("/health")
+async def health():
+    from src.voice_interface import get_voice_interface_info
+    info = get_voice_interface_info()
+    return {"status": "ok", **info}
+```
+
+**Tests:**
+- `tests/test_api_server.py::test_health_endpoint` — Verify `/health` returns `status: "ok"` and valid interface info.
+- `tests/test_api_server.py::test_cors_headers` — Confirm CORS headers present on responses.
+
+#### 39.2: Interface Factory
+
+**File:** `src/api/factory.py` (new)
+
+- Implement `get_voice_interface(entry_point: str) -> VoiceInterface` — a stateless factory that returns the correct interface based on the `entry_point` parameter:
+  - `"livekit"` → `LiveKitVoiceInterface`
+  - `"whatsapp"` → `WhatsAppVoiceInterface` (not yet implemented; stub for Phase 40)
+  - `"mock"` → `MockVoiceInterface`
+- The factory must NOT cache interfaces — each call creates a fresh instance to ensure thread isolation.
+- Add `create_checkpointer(thread_id: str)` that returns a `SqliteSaver` instance keyed by `thread_id`.
+
+```python
+def get_voice_interface(entry_point: str) -> VoiceInterface:
+    """Return a fresh VoiceInterface for the given entry point.
+    
+    Unlike get_voice_interface() in voice_interface.py (which caches),
+    this factory creates a new instance per call for channel isolation.
+    """
+    if entry_point == "livekit":
+        from src.voice_interface import LiveKitVoiceInterface
+        return LiveKitVoiceInterface()
+    elif entry_point == "whatsapp":
+        from src.voice_interface import WhatsAppVoiceInterface
+        return WhatsAppVoiceInterface()
+    else:
+        from src.voice_interface import MockVoiceInterface
+        return MockVoiceInterface()
+```
+
+**Tests:**
+- `tests/test_api_factory.py::test_factory_returns_correct_interface` — Verify each entry_point returns the correct interface type.
+- `tests/test_api_factory.py::test_factory_no_caching` — Confirm two calls with the same entry_point return different instances.
+- `tests/test_api_factory.py::test_factory_unknown_entry_point` — Verify `ValueError` for unknown entry points.
+
+#### 39.3: SqliteSaver Checkpointer
+
+**File:** `src/api/checkpointer.py` (new)
+
+- Replace `_build_checkpointer()` in `src/graph.py` with `create_checkpointer(thread_id: str)` that uses `SqliteSaver`.
+- The SQLite database path is configurable via `CHECKPOINTER_PATH` env var (default: `./data/interviews.db`).
+- Ensure the database directory is created on first use.
+- Add a `get_thread_state(thread_id: str) -> dict | None` helper to retrieve a previous checkpoint.
+- Add a `delete_thread(thread_id: str)` helper for privacy compliance (GDPR-style data deletion).
+
+```python
+from langgraph.checkpoint.sqlite import SqliteSaver
+
+def create_checkpointer(thread_id: str) -> SqliteSaver:
+    db_path = os.environ.get("CHECKPOINTER_PATH", "./data/interviews.db")
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    return SqliteSaver(conn)
+
+def get_thread_state(thread_id: str) -> dict | None:
+    """Retrieve a previous checkpoint by thread_id."""
+    ...
+
+def delete_thread(thread_id: str) -> bool:
+    """Delete all checkpoints for a given thread_id. Returns True if found."""
+    ...
+```
+
+**Tests:**
+- `tests/test_checkpointer.py::test_sqlite_saver_persistence` — Create a checkpoint, restart the checkpointer, verify the checkpoint is retrievable.
+- `tests/test_checkpointer.py::test_thread_isolation` — Create checkpoints for two different thread_ids; verify they don't leak into each other.
+- `tests/test_checkpointer.py::test_delete_thread` — Verify `delete_thread()` removes all checkpoints for a thread_id.
+- `tests/test_checkpointer.py::test_get_thread_state_missing` — Verify `get_thread_state()` returns `None` for a non-existent thread_id.
+
+#### 39.4: LiveKit Route (Real-Time)
+
+**File:** `src/api/routes.py` (new)
+
+- `POST /api/interview/livekit/start` — Accepts `{topics, time_mins, thread_id?, template?}`. Creates a new interview session (or resumes if `thread_id` provided) and returns `{thread_id, status: "started"}`.
+- `POST /api/interview/livekit/{thread_id}/stop` — Signals the interview to stop (sets `_stop_requested` event).
+- `GET /api/interview/livekit/{thread_id}/state` — Returns the current `InterviewState` for monitoring.
+- WebSocket endpoint `WS /api/interview/livekit/{thread_id}/stream` — For real-time audio streaming (placeholder; the actual LiveKit AgentSession handles audio at the protocol level).
+
+The LiveKit route calls `run_interview_async()` with `resume_thread_id` support, using the `SqliteSaver` checkpointer.
+
+```python
+@app.post("/api/interview/livekit/start")
+async def start_livekit_interview(payload: StartInterviewRequest):
+    thread_id = payload.thread_id or f"lk_{uuid4()}"
+    checkpointer = create_checkpointer(thread_id)
+    graph = build_interview_graph()
+    app = graph.compile(checkpointer=checkpointer)
+    # ... start interview in background task
+    return {"thread_id": thread_id, "status": "started"}
+```
+
+**Tests:**
+- `tests/test_routes.py::test_start_livekit_interview` — POST to start endpoint, verify `thread_id` is returned.
+- `tests/test_routes.py::test_resume_livekit_interview` — Start an interview, stop it, resume with the same `thread_id`, verify conversation history is preserved.
+- `tests/test_routes.py::test_livekit_thread_isolation` — Start two concurrent interviews with different `thread_id`s; verify state doesn't cross-contaminate.
+
+#### 39.5: WhatsApp Webhook Route (Async)
+
+**File:** `src/api/routes.py` (continued)
+
+- `POST /api/interview/whatsapp/webhook` — Receives incoming WhatsApp messages (audio files or text). Processes one turn per request:
+  1. Extracts `from` (phone number → `thread_id`).
+  2. If message type is `voice`: downloads the audio, passes it to STT (Whisper), gets transcript.
+  3. If message type is `text`: uses the text directly as transcript.
+  4. Calls `listen_and_evaluate_node` for a single turn via LangGraph.
+  5. Gets the interviewer's response text from state.
+  6. Synthesizes response via TTS (Kokoro).
+  7. Sends the audio response back via WhatsApp API (Twilio or WhatsApp Business API).
+- `POST /api/interview/whatsapp/webhook/verify` — Facebook verification endpoint (required for webhook setup).
+- `GET /api/interview/whatsapp/{thread_id}/history` — Returns conversation history for a WhatsApp thread.
+
+```python
+@app.post("/api/interview/whatsapp/webhook")
+async def whatsapp_webhook(request: Request):
+    payload = await request.json()
+    thread_id = payload.get("from", f"wa_{uuid4()}")
+    
+    # Get or create checkpointer for this thread
+    checkpointer = create_checkpointer(thread_id)
+    
+    # Process one turn
+    ...
+```
+
+**Tests:**
+- `tests/test_routes.py::test_whatsapp_webhook_text` — Send a text message via webhook, verify the interviewer responds with a follow-up question.
+- `tests/test_routes.py::test_whatsapp_webhook_audio` — Mock an audio upload, verify it's transcribed and processed as a response turn.
+- `tests/test_routes.py::test_whatsapp_thread_persistence` — Send two messages in sequence to the same WhatsApp thread; verify state is preserved between turns.
+- `tests/test_routes.py::test_whatsapp_concurrent_threads` — Send messages to two different WhatsApp threads concurrently; verify no state cross-contamination.
+
+#### 39.6: Unified State Transition in Graph
+
+**File:** `src/graph.py` (modified)
+
+- Update `_build_checkpointer()` to use `SqliteSaver` by default (with `MemorySaver` as fallback if `langgraph-checkpoint-sqlite` is not installed).
+- Add `interface_type: str | None` to the initial state in `_default_state()` for tracking which channel the interview originated from.
+- Ensure `run_interview_async()` accepts an optional `interface_type` parameter and passes it through to the state.
+
+**Tests:**
+- `tests/test_graph.py::test_sqlite_saver_default` — Verify `SqliteSaver` is used when `langgraph-checkpoint-sqlite` is installed.
+- `tests/test_graph.py::test_memory_saver_fallback` — Verify `MemorySaver` is used when `langgraph-checkpoint-sqlite` is not installed.
+- `tests/test_graph.py::test_interface_type_in_state` — Verify `_default_state()` includes `interface_type` field.
+
+### Tests Summary
+
+| Test File | Tests |
+|---|---|
+| `tests/test_api_server.py` | Health endpoint, CORS headers |
+| `tests/test_api_factory.py` | Correct interface per entry point, no caching, unknown entry point |
+| `tests/test_checkpointer.py` | Persistence, thread isolation, delete thread, missing thread |
+| `tests/test_routes.py` | LiveKit start/resume, LiveKit thread isolation, WhatsApp text webhook, WhatsApp audio webhook, WhatsApp thread persistence, WhatsApp concurrent threads |
+| `tests/test_graph.py` | SqliteSaver default, MemorySaver fallback, interface_type in state |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/server.py` | **New** — FastAPI app with lifespan management |
+| `src/api/routes.py` | **New** — LiveKit and WhatsApp route handlers |
+| `src/api/factory.py` | **New** — Interface factory (no caching) |
+| `src/api/checkpointer.py` | **New** — SqliteSaver wrapper, thread CRUD helpers |
+| `src/graph.py` | Switch `_build_checkpointer()` to SqliteSaver; add `interface_type` to state |
+| `requirements.txt` | Add `fastapi`, `uvicorn`, `langgraph-checkpoint-sqlite`, `python-multipart` |
+| `tests/test_api_server.py` | **New** |
+| `tests/test_api_factory.py` | **New** |
+| `tests/test_checkpointer.py` | **New** |
+| `tests/test_routes.py` | **New** |
+| `tests/test_graph.py` | Add SqliteSaver and interface_type tests |
+
+### Technical Constraints
+
+- **Privacy**: All STT and TTS remain local. The FastAPI server does not forward audio to any third-party service.
+- **Latency**: LiveKit WebSocket connections maintain sub-500ms round-trip latency. The FastAPI layer adds <50ms overhead for routing.
+- **State isolation**: Each `thread_id` gets its own `SqliteSaver` connection. Concurrent interviews on different threads are fully isolated.
+
+---
+
+## Phase 40: The WhatsAppVoiceInterface Implementation
+
+**Goal:** Adapt the spoken interview logic for an asynchronous, message-based environment. The `WhatsAppVoiceInterface` handles audio file conversion, contextual resumption, and async TTS delivery — all while using the same LangGraph nodes as the live interface.
+
+**Status: PENDING**
+
+### Objectives
+
+1. Implement `WhatsAppVoiceInterface` as a `VoiceInterface` subclass optimized for async voice notes.
+2. Handle WhatsApp's OGG OPUS audio format by converting to WAV for Whisper STT.
+3. Use conversation summaries to "catch up" respondents who return to a thread after a long delay.
+4. Synthesize agent responses into voice notes using Kokoro TTS and deliver via WhatsApp API.
+5. Ensure Nuanced Completeness Scoring (Phase 31) triggers appropriate probing follow-ups.
+
+### Components
+
+#### 40.1: WhatsAppVoiceInterface Class
+
+**File:** `src/voice_interface.py` (append after LiveKitVoiceInterface)
+
+```python
+class WhatsAppVoiceInterface(VoiceInterface):
+    """Asynchronous voice interface for WhatsApp voice notes.
+    
+    Handles:
+    - Audio conversion (OGG OPUS → WAV) via pydub
+    - Contextual resumption using conversation_summary
+    - Async TTS via Kokoro, delivered as WhatsApp voice notes
+    - Single-turn processing model (one message in, one message out)
+    """
+    
+    def __init__(self, thread_id: str | None = None):
+        self._thread_id = thread_id
+        self._whatsapp_client: Any = None  # Twilio/WhatsApp API client
+        self._conversation_summary: str = ""
+        self._last_activity: float | None = None  # monotonic timestamp
+    
+    def speak(self, text: str) -> bytes:
+        """Synthesize text to WAV bytes (not played — returned for WhatsApp delivery)."""
+        ...
+    
+    async def speak_async(self, text: str) -> bytes:
+        """Async TTS: returns WAV bytes for WhatsApp voice note delivery."""
+        ...
+    
+    def listen_and_transcribe(self, timeout_secs: int = 30) -> str:
+        """Not used in async mode. Raises NotImplementedError."""
+        raise NotImplementedError("WhatsAppVoiceInterface uses external STT")
+    
+    async def listen_and_transcribe_async(self, audio_path: str) -> str:
+        """Transcribe a local audio file (received from WhatsApp) using Whisper STT.
+        
+        Args:
+            audio_path: Path to the downloaded audio file (OGG or WAV).
+        
+        Returns:
+            Transcribed text from the voice note.
+        """
+        # Convert OGG OPUS to WAV if needed
+        wav_bytes = self._convert_audio(audio_path)
+        # Transcribe using Whisper
+        text, lang = await self._transcribe(wav_bytes)
+        return text
+```
+
+Key design decisions:
+- `WhatsAppVoiceInterface` does NOT implement `listen_and_transcribe(timeout_secs)` synchronously — WhatsApp operates asynchronously, so transcription is triggered externally by the webhook handler (which downloads the audio file and calls `listen_and_transcribe_async(audio_path)`).
+- The `speak()` and `speak_async()` methods return WAV bytes instead of playing audio — the caller (webhook handler) is responsible for delivering the audio via the WhatsApp API.
+- The interface tracks `_last_activity` to detect long gaps between messages (for contextual resumption).
+
+**Tests:**
+- `tests/test_whatsapp_interface.py::test_speak_returns_wav_bytes` — Verify `speak_async()` returns valid WAV bytes for a known text input.
+- `tests/test_whatsapp_interface.py::test_speak_async_returns_wav_bytes` — Same for async variant.
+- `tests/test_whatsapp_interface.py::test_listen_sync_raises` — Confirm `listen_and_transcribe()` raises `NotImplementedError`.
+- `tests/test_whatsapp_interface.py::test_thread_id_persistence` — Verify the thread_id is stored and accessible.
+
+#### 40.2: Audio Conversion (OGG to WAV)
+
+**File:** `src/voice_interface.py` (method on `WhatsAppVoiceInterface`)
+
+```python
+def _convert_audio(self, input_path: str) -> bytes:
+    """Convert WhatsApp voice note (OGG OPUS) to WAV for Whisper STT.
+    
+    WhatsApp voice notes are sent as OGG OPUS audio. Whisper requires
+    PCM WAV format. Uses pydub for format conversion.
+    
+    Returns:
+        WAV bytes ready for Whisper transcription.
+    """
+    try:
+        import pydub
+        from pydub import AudioSegment
+        
+        audio = AudioSegment.from_file(input_path, format="ogg")
+        audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)  # Whisper expects 16kHz mono 16-bit
+        wav_bytes = io.BytesIO()
+        audio.export(wav_bytes, format="wav")
+        return wav_bytes.getvalue()
+    except ImportError:
+        # Fallback: use ffmpeg directly
+        ...
+```
+
+**Tests:**
+- `tests/test_whatsapp_interface.py::test_ogg_to_wav_conversion` — Create a mock OGG file, convert it, verify the output is valid 16kHz mono WAV.
+- `tests/test_whatsapp_interface.py::test_wav_passthrough` — If input is already WAV, verify it passes through unchanged.
+- `tests/test_whatsapp_interface.py::test_invalid_file_handling` — Verify a non-audio file raises a clear error.
+
+#### 40.3: Contextual Resumption
+
+**File:** `src/voice_interface.py` (method on `WhatsAppVoiceInterface`)
+
+```python
+def _get_contextual_greeting(self, state: InterviewState) -> str | None:
+    """Generate a contextual greeting for respondents returning after a gap.
+    
+    If the respondent hasn't interacted in >30 minutes, provide a brief
+    summary of where the interview left off using the conversation_summary.
+    
+    Returns:
+        A greeting string, or None if no resumption is needed.
+    """
+    if self._last_activity is None:
+        return None  # First interaction — no greeting needed
+    
+    elapsed = time.monotonic() - self._last_activity
+    if elapsed < 30 * 60:  # Less than 30 minutes
+        return None  # Recent — continue naturally
+    
+    summary = state.get("conversation_summary", "")
+    if not summary:
+        return None  # No summary available — continue naturally
+    
+    # Generate a brief recap using the LLM
+    ...
+```
+
+This method is called by the webhook handler before processing a turn. If a greeting is returned, it's prepended to the interviewer's TTS response.
+
+**Tests:**
+- `tests/test_whatsapp_interface.py::test_no_greeting_first_interaction` — First interaction returns no greeting.
+- `tests/test_whatsapp_interface.py::test_no_greeting_short_gap` — Interaction within 30 minutes returns no greeting.
+- `tests/test_whatsapp_interface.py::test_greeting_with_summary` — Interaction after 30+ minutes with a summary returns a greeting.
+- `tests/test_whatsapp_interface.py::test_no_greeting_no_summary` — Interaction after 30+ minutes with no summary returns no greeting.
+
+#### 40.4: Async TTS Delivery
+
+**File:** `src/voice_interface.py` (method on `WhatsAppVoiceInterface`)
+
+```python
+async def deliver_response(self, wav_bytes: bytes, to_number: str) -> str:
+    """Deliver a TTS voice note via WhatsApp API.
+    
+    Args:
+        wav_bytes: WAV audio bytes from Kokoro TTS.
+        to_number: Recipient's WhatsApp phone number (E.164 format).
+    
+    Returns:
+        WhatsApp message ID from the API response.
+    """
+    # Upload audio to a temporary URL (required by WhatsApp API)
+    media_url = await self._upload_audio(wav_bytes, to_number)
+    # Send voice note via WhatsApp API
+    response = await self._whatsapp_client.send_voice(to_number, media_url)
+    return response["id"]
+```
+
+The WhatsApp API integration supports both:
+- **Twilio WhatsApp Sandbox** — via Twilio's REST API (`Messages` resource).
+- **WhatsApp Business API (Cloud API)** — via Meta's Graph API.
+
+Supported via the `WHATSAPP_PROVIDER` env var (`"twilio"` or `"meta"`).
+
+**Tests:**
+- `tests/test_whatsapp_interface.py::test_deliver_response_twilio` — Mock Twilio client, verify voice note is sent with correct media URL.
+- `tests/test_whatsapp_interface.py::test_deliver_response_meta` — Mock Meta client, verify voice note is sent with correct media URL.
+- `tests/test_whatsapp_interface.py::test_deliver_response_api_failure` — Simulate API failure, verify a clear error is raised.
+
+#### 40.5: Completeness Scoring Integration
+
+**File:** `src/api/routes.py` (WhatsApp webhook handler)
+
+When the WhatsApp webhook processes a turn:
+1. The `listen_and_evaluate_node` returns a `completeness_score` (Phase 31).
+2. If `completeness_score < 30`, the probing instruction triggers a follow-up probe.
+3. The webhook handler checks the `completeness_score` and `probing_instruction` in the returned state.
+4. If probing is needed, the handler sends an additional TTS message immediately (no waiting for the respondent to reply).
+
+```python
+# In the WhatsApp webhook handler:
+if completeness_score < 30 and probing_instruction:
+    # Send immediate probe as a separate voice note
+    probe_text = f"Let me follow up: {probing_instruction}"
+    probe_wav = await voice.speak_async(probe_text)
+    await voice.deliver_response(probe_wav, from_number)
+```
+
+**Tests:**
+- `tests/test_routes.py::test_whatsapp_probe_on_low_completeness` — Mock a low completeness score response; verify an additional probe voice note is sent.
+- `tests/test_routes.py::test_whatsapp_no_probe_on_high_completeness` — Mock a high completeness score response; verify no additional probe is sent.
+
+### Tests Summary
+
+| Test File | Tests |
+|---|---|
+| `tests/test_whatsapp_interface.py` | speak returns WAV, speak_async returns WAV, listen_sync raises, thread_id persistence, OGG to WAV conversion, WAV passthrough, invalid file handling, no greeting first interaction, no greeting short gap, greeting with summary, no greeting no summary, deliver_response_twilio, deliver_response_meta, deliver_response_api_failure |
+| `tests/test_routes.py` (additions) | WhatsApp probe on low completeness, WhatsApp no probe on high completeness |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/voice_interface.py` | New `WhatsAppVoiceInterface` class with audio conversion, contextual resumption, async TTS |
+| `src/api/routes.py` | WhatsApp webhook handler with completeness-based probing |
+| `requirements.txt` | Add `pydub`, `twilio` (optional), `requests` (for Meta API) |
+| `tests/test_whatsapp_interface.py` | **New** — 14 tests |
+| `tests/test_routes.py` | Add 2 WhatsApp probing tests |
+
+### Technical Constraints
+
+- **Privacy**: All STT (Whisper) and TTS (Kokoro) processing is local. Audio files are downloaded to a temp directory, processed, then deleted. No audio is stored persistently.
+- **Latency**: WhatsApp prioritizes robustness over speed. TTS synthesis may take 2-5 seconds; the webhook handler responds within 10 seconds (WhatsApp's webhook timeout). If synthesis exceeds 10s, a "processing" ack is sent first.
+- **State recovery**: If the webhook handler crashes mid-turn, the `SqliteSaver` checkpoint ensures the interview can be resumed from the last completed turn.
+
+---
+
+## Phase 41: Unified Analytics & Aggregated Reporting
+
+**Goal:** Merge results from both live (web/LiveKit) and async (WhatsApp) channels into a single research project. Add channel metadata to reports and ensure the aggregator correctly handles mixed-channel datasets.
+
+**Status: PENDING**
+
+### Objectives
+
+1. Ensure the multi-interview aggregation tool seamlessly parses reports from both channels.
+2. Add `interface_type` field to `ReportSummary` and JSON report metadata.
+3. Verify the `AggregatedReportSummary` correctly calculates total coverage and consensus across channels.
+
+### Components
+
+#### 41.1: Global Aggregator Enhancement
+
+**File:** `src/aggregator.py` (modified)
+
+- `_collect_interviews()` now reads `interface_type` from each report's metadata (JSON reports) or infers it from the file path/directory (MD reports).
+- `generate_aggregated_report()` computes:
+  - **Per-channel coverage rates**: `coverage_by_channel: dict[str, dict[str, float]]` — coverage rate for each topic, broken down by channel.
+  - **Cross-channel consensus**: topics where both channels agree on coverage status.
+  - **Cross-channel divergence**: topics where one channel shows `fully_covered` and the other shows `unaddressed`.
+- `AggregatedReportSummary` gains `channel_comparison: dict[str, str]` — free-text LLM-generated comparison of findings by channel.
+
+```python
+# In generate_aggregated_report():
+# Compute per-channel coverage
+coverage_by_channel: dict[str, dict[str, float]] = {}
+for source, summary in interviews:
+    itype = summary.interface_type or "unknown"
+    if itype not in coverage_by_channel:
+        coverage_by_channel[itype] = {}
+    for topic, status in summary.coverage.items():
+        if topic not in coverage_by_channel[itype]:
+            coverage_by_channel[itype][topic] = {"fully": 0, "partial": 0, "unaddressed": 0}
+        coverage_by_channel[itype][topic][status] += 1
+```
+
+**Tests:**
+- `tests/test_aggregator.py::test_multi_channel_aggregation` — Run aggregator on 3 web reports + 3 WhatsApp reports; verify `coverage_by_channel` has both `"livekit"` and `"whatsapp"` entries.
+- `tests/test_aggregator.py::test_channel_comparison_non_empty` — Verify `channel_comparison` is non-empty and mentions both channels.
+- `tests/test_aggregator.py::test_cross_channel_divergence` — Create mock reports where Topic A is `fully_covered` in web but `unaddressed` in WhatsApp; verify `divergent_views` includes Topic A.
+
+#### 41.2: Metadata Tagging in Reports
+
+**File:** `src/reporter.py` (modified)
+
+- `generate_report_node` now accepts an optional `interface_type` parameter (set by the entry point in `src/api/server.py`).
+- `_write_json_report()` includes `interface_type` in `report_metadata`:
+
+```json
+{
+  "report_metadata": {
+    "interface_type": "whatsapp",
+    "date": "2026-06-29T12:00:00",
+    "topics": ["pricing", "brand"],
+    "turn_count": 8,
+    ...
+  }
+}
+```
+
+- `_write_md_report()` adds a channel indicator in the report header: `--- Channel: WhatsApp | Date: 2026-06-29 ---`.
+
+**Tests:**
+- `tests/test_reporter.py::test_json_report_interface_type` — Generate a report with `interface_type="whatsapp"`; verify JSON metadata contains the field.
+- `tests/test_reporter.py::test_md_report_channel_header` — Generate a WhatsApp report; verify the MD header includes the channel indicator.
+
+#### 41.3: API Endpoint for Channel-Filtered Aggregation
+
+**File:** `src/api/routes.py` (modified)
+
+- `POST /api/aggregate` accepts optional `interface_types: list[str]` filter:
+  - `[]` (default) → aggregate all channels
+  - `["livekit"]` → aggregate only web sessions
+  - `["whatsapp"]` → aggregate only WhatsApp sessions
+  - `["livekit", "whatsapp"]` → aggregate all (same as default)
+
+**Tests:**
+- `tests/test_routes.py::test_aggregate_filter_whatsapp` — Call `POST /api/aggregate` with `interface_types: ["whatsapp"]`; verify the report only includes WhatsApp interviews.
+- `tests/test_routes.py::test_aggregate_filter_livekit` — Same with `["livekit"]`.
+- `tests/test_routes.py::test_aggregate_no_filter` — No filter; verify all channels are included.
+
+### Tests Summary
+
+| Test File | Tests |
+|---|---|
+| `tests/test_aggregator.py` (additions) | Multi-channel aggregation, channel comparison non-empty, cross-channel divergence |
+| `tests/test_reporter.py` (additions) | JSON report interface_type, MD report channel header |
+| `tests/test_routes.py` (additions) | Aggregate filter whatsapp, aggregate filter livekit, aggregate no filter |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/aggregator.py` | Enhanced `_collect_interviews()` for `interface_type`; added `coverage_by_channel` computation; added cross-channel comparison |
+| `src/reporter.py` | Added `interface_type` to `report_metadata`; added channel indicator to MD header |
+| `src/api/routes.py` | Added `interface_types` filter to `POST /api/aggregate` |
+| `tests/test_aggregator.py` | Add 3 multi-channel tests |
+| `tests/test_reporter.py` | Add 2 metadata tagging tests |
+| `tests/test_routes.py` | Add 3 aggregation filter tests |
+
+### Technical Constraints
+
+- **Privacy**: `interface_type` is metadata only — no PII is added. WhatsApp phone numbers are NOT included in aggregated reports. Channel breakdown uses anonymized counts (e.g., "3 web sessions, 2 WhatsApp sessions").
+- **Legacy compatibility**: Reports without `interface_type` (from pre-Phase 41) are tagged as `interface_type=None` and included in overall coverage but excluded from channel-broken-down analysis.
+
+---
+
+## Dual-Mode Backend: Implementation Priority Matrix
+
+| Phase | Category | Priority | Impact | Effort |
+|---|---|---|---|---|
+| **39** | Multi-modal gateway | CRITICAL | Foundation for both live and async channels | High |
+| **40** | WhatsApp interface | HIGH | Async interview capability | High |
+| **41** | Unified analytics | MEDIUM-HIGH | Cross-channel research insights | Medium |
+
+### Dependency Graph
+
+```
+Phase 39 (Gateway)
+  ├── Phase 40 (WhatsApp Interface) — depends on factory + SqliteSaver from Phase 39
+  └── Phase 41 (Unified Analytics) — depends on interface_type tagging from Phase 40
+```
+
+### Key Design Decisions (Recap)
+
+1. **LangGraph nodes are channel-agnostic** — `interviewer_node` and `listen_and_evaluate_node` do not know or care whether the interview is live or async. They operate on `InterviewState` and return state updates. The channel logic lives entirely in the `VoiceInterface` implementations.
+
+2. **SqliteSaver is the shared state layer** — Both channels use the same checkpoint database keyed by `thread_id`. This enables cross-channel resumption (start on web, continue on WhatsApp).
+
+3. **Privacy is preserved** — All STT (Whisper) and TTS (Kokoro) processing remains local. No audio leaves the server. WhatsApp phone numbers are used only as `thread_id` identifiers and never appear in reports.
+
+4. **Latency is channel-appropriate** — LiveKit maintains sub-500ms round-trip latency for real-time conversation. WhatsApp accepts variable latency (seconds to minutes between messages) and prioritizes robust state recovery over speed.
+
+---
+
+## Phase 36e2e: Full E2E Test Suite & LiveKit Startup Fix
+
+**Goal:** Establish a comprehensive, layered E2E test suite that validates the complete interview pipeline without a browser, and fix the LiveKit startup configuration so WebRTC media works on macOS.
+
+**Files:** `tests/test_e2e_full.py`, `tests/test_livekit_e2e.py`, `livekit-dev.yaml`, `start-livekit.sh`
+
+**Status: COMPLETED — 59 tests pass (14 in test_e2e_full.py, 45 in test_livekit_e2e.py)**
+
+### Root Cause: LiveKit WebRTC PeerConnection Failure
+
+The browser joined the LiveKit signal channel (WebSocket — `tracks=0` proves signal connected) but failed WebRTC media negotiation (PeerConnection error) and immediately disconnected.
+
+**Root cause:** `--dev` mode overrides `rtc.node_ip` set in the YAML config file. LiveKit auto-detected the LAN IP (192.168.x.x) and advertised it in ICE candidates. ICE connectivity checks (STUN, small UDP) passed, but DTLS handshake (larger UDP) timed out because macOS Application Firewall blocks non-loopback UDP for unsigned binaries. The `livekit-dev.yaml` already had `rtc.node_ip: 127.0.0.1` but `--dev` was overriding it.
+
+**Fix:** The `--node-ip` CLI flag always wins over `--dev` and config files:
+```bash
+livekit-server --dev --node-ip 127.0.0.1 --keys "KEY: SECRET"
+```
+
+### Test Architecture (4 Layers)
+
+```
+tests/test_e2e_full.py
+  Layer 1 — HTTP API              (no live servers — uses ASGI transport)
+  Layer 2 — LiveKit connectivity  (requires livekit-server at 127.0.0.1:7880)
+  Layer 3 — Agent audio pipeline  (TTS synthesis, AudioSource, Silero VAD)
+  Layer 4 — Full interview turn   (agent + Python-simulated respondent)
+```
+
+Layer 1 tests always run. Layers 2-4 skip automatically if LiveKit is not running (`@pytest.mark.livekit_server`).
+
+### Bugs Found and Fixed
+
+#### Bug 1: WebSocket tests used wrong transport class (both test files)
+
+`test_researcher_ws_sends_initial_message` used `ASGITransport` from `httpx`, which only handles HTTP. WebSocket upgrade requests returned 404 Not Found. The same bug existed in `tests/test_livekit_e2e.py`.
+
+**Fix:** Use `ASGIWebSocketTransport` from `httpx_ws.transport`. The `AsyncClient` must be entered as a context manager to initialize the transport's internal `anyio` task group:
+```python
+async with AsyncClient(transport=ASGIWebSocketTransport(app=app), base_url="http://test") as client:
+    async with aconnect_ws("/ws/researcher/...", client) as ws:
+        msg = await ws.receive_json()
+```
+
+In `test_livekit_e2e.py`, the `_ws_connect_app` helper was refactored from a plain async method into an `@asynccontextmanager` to ensure proper `AsyncClient` lifecycle.
+
+#### Bug 2: Two-participant test race condition
+
+`test_two_participants_see_each_other` connected both rooms simultaneously via `asyncio.gather()` then slept 1.0s. When both rooms connected at the same instant, the LiveKit FFI callbacks raced against the sleep — `remote_participants` was not populated before the assertion.
+
+**Fix:** Connect sequentially (room_a first, then room_b) so each connection generates a participant-join event the other can see. Replace the fixed sleep with a polling loop (0.2s intervals, 5s deadline).
+
+### LiveKit Startup Script
+
+Created `start-livekit.sh` — reads keys from `.env`, kills any existing server, starts LiveKit with `--node-ip 127.0.0.1`. Updated `livekit-dev.yaml` comment to document the correct startup approach.
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `tests/test_e2e_full.py` | **New** — 15 tests across 4 layers; WebSocket transport fix; two-participant race fix |
+| `tests/test_livekit_e2e.py` | Fixed `_ws_connect_app`: `@asynccontextmanager`, `ASGIWebSocketTransport`, correct `AsyncClient` lifecycle |
+| `livekit-dev.yaml` | Updated comment: `--dev` overrides YAML `rtc.node_ip`; correct startup uses `--node-ip` CLI flag |
+| `start-livekit.sh` | **New** — reads `.env`, kills existing server, starts with `--node-ip 127.0.0.1` |
+
+### Running the Tests
+
+```bash
+# Start LiveKit (required for layers 2-4)
+./start-livekit.sh &
+
+# Run all layers (skips 2-4 if LiveKit not running)
+python3 -m pytest tests/test_e2e_full.py tests/test_livekit_e2e.py -v
+
+# Run layer 1 only (no LiveKit needed — fast)
+python3 -m pytest tests/test_e2e_full.py -v -m "not livekit_server"
+
+# Run the full test suite (172 tests)
+python3 -m pytest tests/ -v
+```
+
+---
+
+## Phase 36e2e-fix1: TTS Quality Regression & STT Audio Corruption
+
+**Goal:** Fix two critical bugs that caused voice quality to drop and recording to silently fail after the first question.
+
+**Files:** `src/api/livekit_agent.py`, `tests/test_e2e_full.py`
+
+**Status: COMPLETED — 10 tests pass without LiveKit; all LiveKit-dependent tests run when server is up**
+
+### Bug 1: TTS quality — wrong Python environment
+
+**Symptom:** Voice quality drops to macOS `say` (Samantha) after the first greeting. The greeting may sound different from subsequent questions.
+
+**Root cause:** `synthesize_tts()` attempted `from aivoice_engine.tts import KokoroMLXTTS` from system Python. The `aivoice_engine` package is only installed in `tts_venv`, so the import silently failed (caught by `except Exception`). The fallback was macOS `say -v Samantha` — a much lower-quality voice. The `tts_helper.py` + `tts_venv` path (which was proven working) was never tried.
+
+**Fix:**
+1. Primary: call `TTS_VENV_PYTHON TTS_HELPER --text "..."` subprocess — KokoroTTS in `tts_venv` (float32 PCM @ 24kHz)
+2. Convert output: `float32 → clip → int16 → WAV` via new `_pcm_f32_to_wav()` helper
+3. Return WAV with RIFF header so `capture_pcm16()` reads the correct 24kHz sample rate
+4. Fallback: macOS `say` + ffmpeg → 24kHz WAV (unchanged, but now also outputs 24kHz)
+
+### Bug 2: STT audio corruption — float32 overflow clips all samples
+
+**Symptom:** After the greeting plays, the interview loop never generates a follow-up question. Backend logs "Empty transcript, skipping turn" for every detected utterance. The interview stalls.
+
+**Root cause:** `transcribe_audio()` did:
+```python
+audio_np = np.frombuffer(audio_bytes, dtype=np.int16)          # int16 values: [-32768, 32767]
+sf.write(wav_path, audio_np.astype(np.float32), 16000, ...)    # float32 values: [-32768.0, 32767.0]
+```
+`soundfile` with `subtype="PCM_16"` expects float32 in `[-1.0, 1.0]`. Values outside this range are **clipped to ±1.0** — every sample becomes max int16 (32767), producing a hard square wave. Whisper receives 100% distorted audio and returns an empty transcript.
+
+**Fix:** Write int16 directly — `sf.write(wav_path, audio_np, 16000)` — soundfile handles int16 ndarrays correctly without clipping.
+
+### Bug 3: Transcript extraction regex — left `[-->]` junk in output
+
+**Symptom:** Even when Whisper returned a transcript (with correctly formatted audio), the extracted text contained `[-->]` artifacts that could confuse the LLM.
+
+**Root cause:** Old regex `r"\d{2}:\d{2}:\d{2}\.\d+ ?"` stripped the timestamp numbers but not the surrounding `[` `-->` `]` delimiters.
+
+**Fix:** Match the full `[time --> time]` prefix: `re.sub(r"\[[\d:.,\s]+-->\s*[\d:.,\s]+\]\s*", "", line)`
+
+**Whisper stdout format:** `[00:00:00.000 --> 00:00:02.060]   Hello world.` → after fix: `Hello world.`
+
+### Additional fixes in `synthesize_tts`
+
+- **Duration estimate** — replaced the wrong `len(wav_bytes) / 32000` (assumed 16kHz int16) with `_wav_duration_secs(wav_bytes)` which reads the actual sample rate from the WAV header. This prevents the agent from starting to listen before TTS finishes playing.
+- **`WHISPER_BIN` env var** — `transcribe_audio` now checks `WHISPER_BIN` first (matches `.env` path), falls back to `WHISPER_CMD`, then `"whisper-cli"`.
+- **Minimum audio gate** — raised from 100 bytes to 16000 bytes (0.5s at 16kHz int16) to skip VAD end-of-speech events from very short noise bursts.
+
+### New Tests Added (Layer 0 — no LiveKit needed)
+
+| Test | What it catches |
+|---|---|
+| `TestAudioPipelineUnit::test_stt_audio_not_clipped` | soundfile.write(int16) preserves amplitude; would fail with old float32 path |
+| `TestAudioPipelineUnit::test_pcm_f32_to_wav_roundtrip` | `_pcm_f32_to_wav` produces valid 24kHz WAV with correct amplitude |
+| `TestAudioPipelineUnit::test_whisper_transcript_extraction` | Regex correctly strips `[time --> time]` prefix |
+| `TestAgentAudioPipeline::test_tts_uses_kokoro_not_say` | Verifies KokoroTTS path active (duration > 2s for 10-word sentence) |
+| `TestAgentAudioPipeline::test_stt_transcribes_real_audio` | Full STT round-trip: TTS → 16kHz resample → Whisper → non-empty text |
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `src/api/livekit_agent.py` | Added `_pcm_f32_to_wav()`, `_wav_duration_secs()`; rewrote `synthesize_tts()` to use `tts_helper.py` primary; fixed `transcribe_audio()` float32→int16 normalization bug; fixed timestamp regex; added `WHISPER_BIN` lookup; raised minimum audio gate to 16000 bytes; fixed duration estimates to use `_wav_duration_secs()` |
+| `tests/test_e2e_full.py` | Added `TestAudioPipelineUnit` (Layer 0, no LiveKit); added `test_tts_uses_kokoro_not_say` and `test_stt_transcribes_real_audio` to `TestAgentAudioPipeline` |
+
+---
+
+## Phase 36e2e-fix2: Respondent Pre-Join Flow & Researcher UX Fixes
+
+**Goal:** Fix three issues found in live testing: (1) audio device selection was inside the LiveKit room (wrong timing), (2) no audio output because browser autoplay was never unlocked, (3) researcher dashboard had no entry point and topics were always empty.
+
+**Files:** `frontend/src/pages/RespondentLanding.tsx`, `frontend/src/pages/RespondentView.tsx`, `frontend/src/pages/ControlRoom.tsx`, `frontend/src/App.tsx`
+
+**Status: COMPLETED**
+
+### Bug 1: Device selection inside LiveKit room
+
+**Root cause:** `DeviceSelector` used `useMediaDeviceSelect` from `@livekit/components-react`, which requires a LiveKit room context. This forced device selection to happen AFTER joining the room — wrong UX. The respondent couldn't choose their mic before connecting.
+
+**Fix:** Redesigned `RespondentLanding.tsx` with a 2-step pre-join flow:
+1. Enter session ID → click "Set up audio →"
+2. Browser requests mic permission via `getUserMedia({audio: true})` (this IS a user gesture)
+3. `enumerateDevices()` returns labeled devices (only available after permission grant)
+4. Respondent selects mic and speaker from dropdowns
+5. Selections stored in `sessionStorage` → click "Join Interview" → navigate to room
+
+Selected device IDs are read from `sessionStorage` in `RespondentView.tsx` and passed to LiveKit via `options.audioCaptureDefaults.deviceId`.
+
+### Bug 2: No audio output (browser autoplay blocked)
+
+**Root cause:** Browser autoplay policy blocks audio playback until a user gesture occurs. The previous flow navigated from the landing page directly into the LiveKit room without a gesture that unlocked audio. Inside the room, `<StartAudio>` rendered a small button at the bottom which users didn't notice.
+
+**Fix:** The `getUserMedia()` call in step 2 of the landing page flow IS a user gesture that permanently unlocks audio autoplay for the session. By the time the user reaches `RespondentView.tsx`, the browser's audio context is already unlocked. Removed `<StartAudio>` (no longer needed) and the floating `DeviceSelector`.
+
+### Bug 3: Researcher had no entry point + topics always empty
+
+**Root causes:**
+- No navigation from the landing page to the researcher control room
+- ControlRoom always sent `topics: []` — agent had no research topics, LLM generated arbitrary questions
+- `/researcher/` without an ID caused `interviewId = undefined` → ID mismatch between broadcaster and WS
+
+**Fixes:**
+1. Added "Researcher? Open Control Room →" link to `RespondentLanding.tsx`
+2. Added `/researcher` route (no ID) to `App.tsx` that generates a fresh `interview_{timestamp}` ID and redirects
+3. Added topic input field to ControlRoom top bar (pre-filled with example topics)
+4. Added "Respondent link ↗" next to the interview ID so researcher can share it instantly
+5. Topics are now parsed from the comma-separated input and sent to the backend
+
+### Files Modified
+
+| File | Changes |
+|---|---|
+| `frontend/src/pages/RespondentLanding.tsx` | Complete rewrite: 2-step pre-join flow (ID entry → device setup → join); `getUserMedia` for permission + autoplay unlock; `sessionStorage` for device IDs; "Researcher" link |
+| `frontend/src/pages/RespondentView.tsx` | Removed `DeviceSelector` and `StartAudio`; reads device IDs from `sessionStorage`; passes them to LiveKit via `options.audioCaptureDefaults` |
+| `frontend/src/pages/ControlRoom.tsx` | Added `topicsInput` state and text input in top bar; sends parsed topics to backend; added "Respondent link" next to interview ID |
+| `frontend/src/App.tsx` | Added `/researcher` route (no ID) that redirects to `/researcher/interview_{timestamp}`; imported `Navigate` |

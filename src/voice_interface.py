@@ -23,6 +23,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from src import logger
+
 import numpy as np
 import sounddevice as sd
 
@@ -1333,7 +1335,7 @@ _LOCAL_LIVEKIT_STARTED = False
 _livekit_server_proc: Any = None  # keep reference to prevent GC from killing the server
 
 # Defaults — overwritten by get_voice_interface_info() after dotenv load
-_DEFAULT_LIVEKIT_URL = "ws://localhost:7880"
+_DEFAULT_LIVEKIT_URL = "ws://127.0.0.1:7880"
 _DEFAULT_LIVEKIT_API_KEY = "kWXH9SaJuQ1AF0NgOZmOSXNPDx61XQ7J67rFjl52yg8"
 _DEFAULT_LIVEKIT_API_SECRET = "kJ94GktZa9JQCxEC0WLYawMgQpirWwyUelAeK9d5Cw6LfBJcIgljGbyFuGTHQODH"
 _DEFAULT_LIVEKIT_BIN = "/opt/homebrew/bin/livekit-server"
@@ -1440,14 +1442,14 @@ async def ensure_local_livekit_server() -> bool:
             # TCP check on port 7880
             sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
             sock.settimeout(0.1)
-            result = sock.connect_ex(("localhost", 7880))
+            result = sock.connect_ex(("127.0.0.1", 7880))
             if result == 0:
                 sock.close()
                 # HTTP health check — the server exposes /healthz
                 import urllib.request as _urllib
 
                 try:
-                    resp = _urllib.urlopen("http://localhost:7880/", timeout=1)
+                    resp = _urllib.urlopen("http://127.0.0.1:7880/", timeout=1)
                     if resp.status == 200:
                         # Verify server stays alive for 2 seconds (prevents crash-on-start)
                         await asyncio.sleep(2.0)
@@ -1564,3 +1566,93 @@ def get_voice_interface() -> VoiceInterface:
             _voice_interface_cache = MockVoiceInterface()
             print(f"[Voice] Using {type(_voice_interface_cache).__name__}")
     return _voice_interface_cache
+
+
+def set_voice_interface(voice: VoiceInterface) -> None:
+    """Swap the voice interface singleton (used by the web respondent flow).
+
+    Call this before starting an interview that runs over WebSocket,
+    so that all graph nodes use the queue-based interface instead of
+    the default hardware-backed one.
+    """
+    global _voice_interface_cache
+    _voice_interface_cache = voice
+
+
+class WebVoiceInterface(VoiceInterface):
+    """Queue-based voice interface for the web respondent flow.
+
+    Audio is exchanged via asyncio queues:
+    - ``audio_input_queue``: raw PCM bytes from the browser (for STT)
+    - ``audio_output_queue``: TTS audio bytes to send to the browser
+
+    ``on_tts_played`` is called when the browser finishes playing TTS audio.
+    """
+
+    def __init__(
+        self,
+        audio_input_queue: asyncio.Queue | None = None,
+        audio_output_queue: asyncio.Queue | None = None,
+        on_tts_played: callable | None = None,
+    ) -> None:
+        self._audio_input_queue = audio_input_queue or asyncio.Queue()
+        self._audio_output_queue = audio_output_queue or asyncio.Queue()
+        self._on_tts_played = on_tts_played
+        self._stt_func: callable | None = None
+        self._tts_func: callable | None = None
+
+    def set_stt(self, func: callable) -> None:
+        """Set the STT function (called with raw PCM bytes, returns text)."""
+        self._stt_func = func
+
+    def set_tts(self, func: callable) -> None:
+        """Set the TTS function (called with text, returns audio bytes)."""
+        self._tts_func = func
+
+    async def speak_async(self, text: str) -> None:
+        """Generate TTS audio and send to browser via output queue.
+
+        NOTE: Does NOT call on_tts_played — the main WS loop handles
+        signaling after sending audio to the browser and receiving
+        playback confirmation.
+        """
+        if self._tts_func is None:
+            return
+        audio_bytes = self._tts_func(text)
+        if asyncio.iscoroutine(audio_bytes):
+            audio_bytes = await audio_bytes
+        if audio_bytes:
+            await self._audio_output_queue.put(audio_bytes)
+
+    async def listen_and_transcribe_async(self) -> str:
+        """Wait for audio from the browser and transcribe it.
+
+        Receives complete utterances (flushed by the WS handler after
+        a silence gap), not individual frames.
+        """
+        logger.info("[VOICE] Waiting for utterance from input queue...")
+        audio_bytes = await self._audio_input_queue.get()
+        logger.info("[VOICE] Received utterance: %d bytes", len(audio_bytes) if audio_bytes else 0)
+        if self._stt_func is None or not audio_bytes:
+            return ""
+        result = self._stt_func(audio_bytes)
+        if asyncio.iscoroutine(result):
+            result = await result
+        text = result or ""
+        logger.info("[VOICE] STT returned: %s", repr(text[:100]))
+        return text
+
+    def speak(self, text: str) -> None:
+        raise NotImplementedError("WebVoiceInterface only supports async speak_async")
+
+    def listen_and_transcribe(self, timeout_secs: int = 30) -> str:
+        raise NotImplementedError("WebVoiceInterface only supports async listen_and_transcribe_async")
+
+    async def stop(self) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        pass
+
+    def calibrate(self) -> None:
+        pass

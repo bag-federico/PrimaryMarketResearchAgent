@@ -323,3 +323,49 @@ Choose one of the following transition patterns:
 - Simple pivot: "Let me move on to a different topic — {next_topic}."
 - Urgent/wrap-up mode: Skip the transition entirely. Directly ask about {next_topic}.
 """
+
+
+# ---------------------------------------------------------------------------
+# Helper: build a prompt list for the LiveKit agent's _generate_utterance()
+# ---------------------------------------------------------------------------
+
+def get_interviewer_prompt(
+    topics: list,
+    topic_coverage: dict,
+    conversation_history: str,
+    current_topic: str,
+    urgency_instruction: str = "",
+) -> list:
+    """Build a list of LangChain message dicts for the LiveKit agent's LLM call.
+
+    Returns messages suitable for ``llm.invoke(prompt)``.
+    """
+    from langchain_core.messages import SystemMessage, HumanMessage
+
+    uncovered = [t for t, s in topic_coverage.items() if s == "unaddressed"]
+    partial = [t for t, s in topic_coverage.items() if s == "partially_covered"]
+    covered = [t for t, s in topic_coverage.items() if s == "fully_covered"]
+
+    coverage_lines = []
+    for t in topics:
+        status = topic_coverage.get(t, "unaddressed")
+        badge = {"unaddressed": "◯", "partially_covered": "◑", "fully_covered": "●"}.get(status, "◯")
+        coverage_lines.append(f"  {badge} {t} ({status})")
+
+    system = (
+        "You are a world-class qualitative Market Research Specialist.\n"
+        "Your tone is professional, empathetic, and conversational.\n\n"
+        f"Research topics: {', '.join(topics)}\n"
+        f"Current topic: {current_topic}\n\n"
+        "Coverage:\n" + "\n".join(coverage_lines) + "\n\n"
+        "Instructions:\n"
+        "1. Ask EXACTLY ONE question or probing follow-up (1-3 sentences max).\n"
+        "2. Focus on the current topic unless fully covered.\n"
+        "3. Output pure conversational text — no markdown, bullets, or headers.\n"
+        "4. Do NOT end the interview unless all topics are fully covered.\n"
+        + urgency_instruction
+    )
+
+    human = f"Recent conversation:\n{conversation_history}\n\nGenerate your next question or follow-up."
+
+    return [SystemMessage(content=system), HumanMessage(content=human)]

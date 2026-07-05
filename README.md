@@ -18,6 +18,7 @@ Multiple interviews are aggregated into consolidated cross-interview analyses id
 | **Structured, actionable output** | Every interview generates a report with executive summary, per-topic findings, and verbatim quotes — ready for stakeholder review or downstream analysis |
 | **Unlimited scale** | Run 1 interview or 100 in parallel. The same agent, same quality, no marginal staffing cost |
 | **Fully private** | All voice processing and LLM inference run locally. No audio or transcripts leave the machine |
+| **Real-time stakeholder monitoring** | Researchers can observe live interviews via a control room dashboard with topic coverage, time tracking, signal strength, and live transcription — without accessing raw audio |
 
 ## How It Works
 
@@ -54,6 +55,9 @@ The agent conducts interviews following a structured flow:
 - **Structured reporting** — Executive summaries, per-topic findings, verbatim quotes, full transcripts
 - **Cross-interview aggregation** — Consolidates multiple interviews into consensus/divergent findings
 - **Configurable templates** — Define topic-specific sub-questions, time budgets, and priority ordering
+- **Web API server** — FastAPI-based REST + WebSocket server for remote interview management and real-time state streaming
+- **Respondent Focus Mode** — Minimalist React interface for interviewees with live mic indicator, topic transition overlays, and real-time coverage progress panel
+- **Researcher Control Room** — Real-time monitoring dashboard with topic coverage map, time gauge, signal strength, live transcription, and manual topic override
 
 ## Output
 
@@ -79,7 +83,7 @@ The agent is built on LangGraph's `StateGraph` with three core nodes (interviewe
 
 ## Status
 
-All 23 core phases are implemented and tested with 84+ unit and integration tests. The system supports three voice modes (mock for testing, real for local interviews, LiveKit for remote interviews) and includes a complete report generation and multi-interview aggregation pipeline.
+All 37 core phases are implemented and tested with 112+ unit and integration tests. The system supports three voice modes (mock for testing, real for local interviews, LiveKit for remote interviews), includes a complete report generation and multi-interview aggregation pipeline, and exposes a FastAPI web server with REST endpoints and WebSocket state streaming for remote interview management.
 
 ## License
 

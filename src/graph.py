@@ -79,6 +79,8 @@ async def run_interview_async(
     resume_thread_id: str | None = None,
     template=None,
     report_format: Literal["md", "json", "both"] = "md",
+    state_callback=None,
+    thread_id: str | None = None,
 ) -> InterviewState:
     """Execute a full interview session asynchronously and return the final state.
 
@@ -151,7 +153,20 @@ async def run_interview_async(
     config = {"configurable": {"thread_id": thread_id}}
 
     try:
-        result = await app.ainvoke(state, config)
+        if state_callback:
+            # Use astream() to invoke the callback after each node execution
+            # This enables real-time state broadcasting to WebSocket clients
+            result = state
+            async for chunk in app.astream(state, config):
+                # LangGraph 1.x astream yields dicts: {'node_name': state_chunk}
+                node, data = next(iter(chunk.items()))
+                try:
+                    await state_callback(node, data)
+                except Exception as e:
+                    logger.warning("State callback failed for node %s: %s", node, e)
+                result = data
+        else:
+            result = await app.ainvoke(state, config)
     except KeyboardInterrupt:
         print("\n\nInterview interrupted by user.")
         # Phase 10: stop any active voice I/O (TTS playback, recording)

@@ -17,11 +17,19 @@ def synthesize(text: str, voice: str = "af_heart", speed: float = 1.0,
 
 
 if __name__ == "__main__":
-    # CLI: tts_helper.py <text> [voice] [speed] [output.wav]
-    text = sys.argv[1]
-    voice = sys.argv[2] if len(sys.argv) > 2 else "af_heart"
-    speed = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
-    out_path = sys.argv[4] if len(sys.argv) > 4 else None
+    # CLI: tts_helper.py [--text TEXT] [voice] [speed] [output.wav]
+    args = sys.argv[1:]
+    text = None
+    idx = 0
+    if args and args[0] == "--text":
+        text = args[1]
+        idx = 2
+    else:
+        text = args[0] if args else ""
+        idx = 1
+    voice = args[idx] if idx < len(args) and not args[idx].startswith("-") else "af_heart"
+    speed = float(args[idx + 1]) if idx + 1 < len(args) and not args[idx + 1].startswith("-") else 1.0
+    out_path = args[idx + 2] if idx + 2 < len(args) else None
 
     audio_bytes = synthesize(text, voice=voice, speed=speed, out_path=out_path)
     sys.stdout.buffer.write(audio_bytes)

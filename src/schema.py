@@ -135,6 +135,9 @@ class InterviewState(TypedDict, total=False):
     previous_topic: str | None
     """The topic covered in the immediately preceding turn (Phase 29). Used for transition hints."""
 
+    topic_transition_text: str | None
+    """A natural-language transition cue shown to the respondent on topic switches (Phase 36)."""
+
 
 # ---------------------------------------------------------------------------
 # Pydantic models for the Coverage Evaluator

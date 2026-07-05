@@ -1,0 +1,27 @@
+# LiveKit server config for local development on macOS.
+#
+# The ONLY critical change from the default is rtc.node_ip.
+# Without it, LiveKit auto-detects 192.168.x.x as the node IP and
+# advertises that in ICE candidates. ICE connectivity checks (STUN, small
+# UDP) pass, but DTLS handshake (larger UDP) times out because macOS blocks
+# non-loopback UDP for apps not explicitly allowed in the Application Firewall.
+# Forcing node_ip: 127.0.0.1 routes all WebRTC through loopback, which
+# bypasses the firewall entirely.
+#
+# Usage — IMPORTANT: --dev mode overrides rtc.node_ip from the config file.
+# The --node-ip CLI flag always wins, so pass it explicitly:
+#
+#   pkill -f livekit-server
+#   source .env && livekit-server --dev --node-ip 127.0.0.1 \
+#     --keys "$LIVEKIT_API_KEY: $LIVEKIT_API_SECRET"
+#
+# Or use the startup script:  ./start-livekit.sh
+#
+# Keys stay in .env / passed via --keys flag; do not commit secrets here.
+
+port: 7880
+
+rtc:
+  node_ip: 127.0.0.1
+  use_external_ip: false
+  # tcp_port left at default (7881) for TCP ICE fallback

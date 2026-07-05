@@ -9,6 +9,7 @@ python-dotenv>=1.0.0
 # aivoice>=1.6.0
 
 # aivoice dependencies (auto-installed with aivoice package)
+livekit-api>=0.10.0
 livekit-agents>=1.0.0
 livekit-plugins-openai>=1.0.0
 livekit-plugins-silero>=1.0.0
@@ -18,3 +19,10 @@ soundfile>=0.12.0
 # Optional: semantic topic matching fallback (Phase 33)
 # Installed via: pip install sentence-transformers
 # Gracefully degrades to keyword matching if not available
+
+# Web backend & transport layer (Phase 35a)
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=14.0
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4

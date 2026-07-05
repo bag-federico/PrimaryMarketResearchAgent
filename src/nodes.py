@@ -30,6 +30,10 @@ warnings.filterwarnings("ignore", category=UserWarning, module="langchain_core._
 # Phase 10: module-level flag set by voice.stop() to signal interview termination
 _stop_requested = threading.Event()
 
+# Phase 37: manual topic overrides from the researcher control room
+# interview_id -> topic name; cleared after the interviewer picks the overridden topic
+_topic_override: dict[str, str] = {}
+
 
 def stop_interview() -> None:
     """Signal that the interview should be stopped.
@@ -98,8 +102,8 @@ def _retry_invoke(llm, messages, max_retries: int | None = None, backoff_factor:
 async def _retry_invoke_async(llm, messages, max_retries: int | None = None, backoff_factor: float | None = None):
     """Invoke an LLM with exponential backoff on transient failures (async).
 
-    Uses ``await asyncio.sleep()`` so the event loop stays responsive during
-    retries.  Same retry logic, same exceptions, as ``_retry_invoke()``.
+    Uses ``asyncio.to_thread()`` so the synchronous ``llm.invoke()`` does not
+    block the event loop.  Uses ``await asyncio.sleep()`` for retries.
 
     Retries on TimeoutError, ConnectionError, OSError, and RateLimitError.
     Returns the last result (whether successful or not).
@@ -112,7 +116,12 @@ async def _retry_invoke_async(llm, messages, max_retries: int | None = None, bac
     last_exc: Exception | None = None
     for attempt in range(1 + max_retries):
         try:
-            return llm.invoke(messages)
+            logger.debug("[LLM] invoking attempt %d/%d", attempt + 1, 1 + max_retries)
+            # llm.invoke() is synchronous — run in thread pool to avoid
+            # blocking the event loop (critical for WS interview flow).
+            result = await asyncio.to_thread(llm.invoke, messages)
+            logger.debug("[LLM] invoke returned, type=%s", type(result).__name__)
+            return result
         except (TimeoutError, ConnectionError, OSError) as e:
             last_exc = e
             if attempt < max_retries:
@@ -591,9 +600,11 @@ def _semantic_match_coverage(response: str, topics: list[str]) -> dict[str, str]
 
 async def interviewer_node(state: InterviewState) -> InterviewState:
     """Generate the interviewer's next utterance and inject it into state."""
+    logger.debug("[NODE] interviewer_node entered, turn=%d", state.get("turn_count", 0))
     # Guard: if the previous node set next_step to "end" (e.g. user quit),
     # skip generating a new utterance and let the router terminate the graph.
     if state.get("next_step") == "end":
+        logger.debug("[NODE] interviewer_node: next_step=end, returning")
         return state
 
     llm = _build_llm(node_name="interviewer").with_structured_output(InterviewerOutput)
@@ -747,7 +758,13 @@ async def interviewer_node(state: InterviewState) -> InterviewState:
     # Phase 15a: use strategic topic selection for current_topic fallback
     recommended_topic = focus_topic or state.get("current_topic")
     if not recommended_topic:
-        recommended_topic = _strategic_topic_selection(state)
+        # Phase 37: check for manual topic override from control room
+        override = _topic_override.pop("__current__", None)
+        if override:
+            logger.info("Applying topic override: %s", override)
+            recommended_topic = override
+        else:
+            recommended_topic = _strategic_topic_selection(state)
 
     return {
         "conversation_history": updated_history,
@@ -770,12 +787,15 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
     Uses async voice I/O (streaming TTS playback, VAD-based STT) so the
     event loop is not blocked during audio operations.
     """
+    logger.debug("[NODE] listen_and_evaluate_node entered, utterance=%s", state.get("last_interviewer_utterance", "")[:50] if state.get("last_interviewer_utterance") else "None")
     voice = get_voice_interface()
     utterance = state.get("last_interviewer_utterance", "")
 
     # 1. Speak the interviewer's utterance (async — streaming TTS)
+    logger.debug("[NODE] speak_async: %s", utterance[:80])
     if utterance:
         await voice.speak_async(utterance)
+        logger.debug("[NODE] speak_async completed")
 
     # Phase 10: check if stop was requested during TTS playback
     if is_stop_requested():
@@ -963,6 +983,14 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
     else:
         recommended = next_topic or _strategic_topic_selection(state)
 
+    # Phase 36: set topic_transition_text when switching topics
+    topic_transition_text: str | None = None
+    if recommended is not None and recommended != old_topic:
+        from src.prompts import TRANSITION_TEMPLATES
+        import random
+        template = random.choice(TRANSITION_TEMPLATES)
+        topic_transition_text = template.format(next_topic=recommended)
+
     # 7. Merge confidence scores (Phase 21)
     old_confidence = dict(state.get("topic_confidence", {}))
     for topic, score in new_confidence.items():
@@ -1030,6 +1058,7 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         "consecutive_probes": new_consecutive_probes,  # Phase 17
         "topic_confidence": old_confidence,  # Phase 21
         "conversation_summary": new_summary,  # Phase 24
+        "topic_transition_text": topic_transition_text,  # Phase 36
     }
 
 

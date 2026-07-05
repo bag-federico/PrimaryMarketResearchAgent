@@ -1,0 +1,9 @@
+[server]
+host = "127.0.0.1"
+port = 8000
+factory = true
+app = "src.api.server:create_app"
+
+[uvicorn]
+ws_ping_interval = null
+ws_ping_timeout = null

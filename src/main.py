@@ -155,12 +155,54 @@ def parse_args() -> argparse.Namespace:
         help="Skip per-user VAD calibration at interview start. "
              "Uses the default or VOICE_SPEECH_THRESHOLD env var instead.",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        default=False,
+        help="Run the FastAPI web server instead of a CLI interview. "
+             "Starts HTTP + WebSocket server on port 8000.",
+    )
+    parser.add_argument(
+        "--serve-port",
+        type=int,
+        default=8000,
+        help="Port for the web server (default: 8000).",
+    )
     return parser.parse_args()
 
 
 async def main() -> None:
     load_dotenv()
     args = parse_args()
+
+    # Phase 35a: run the FastAPI web server instead of CLI interview
+    if args.serve:
+        from src import setup_logging
+
+        setup_logging(level=args.log_level, log_file=args.log_file)
+
+        from src.api.server import create_app
+        import uvicorn
+
+        app = create_app()
+        print(f"\n{'=' * 60}")
+        print(f"  MARKET RESEARCH API SERVER")
+        print(f"{'=' * 60}")
+        print(f"  API docs   : http://localhost:{args.serve_port}/docs")
+        print(f"  Health     : http://localhost:{args.serve_port}/health")
+        print(f"  Listening  : http://0.0.0.0:{args.serve_port}")
+        print(f"{'=' * 60}\n")
+
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host="0.0.0.0",
+                port=args.serve_port,
+                log_level="info",
+            )
+        )
+        await server.serve()
+        return
 
     # Phase 17a: visualize graph and exit
     if args.visualize:
