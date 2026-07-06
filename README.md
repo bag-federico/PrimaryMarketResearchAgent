@@ -1,18 +1,48 @@
-# Primary Market Research Voice Agent
+# Primary Market Research Agent
 
-An AI interviewer that conducts live spoken interviews in the browser — from opening questions through strategic probing to structured report generation — entirely in natural voice conversation, with no human moderator required.
+An AI interviewer that conducts live qualitative research interviews — by voice in the browser, or asynchronously over WhatsApp — without a human moderator. Researchers define the topics; the agent asks, probes, adapts, and delivers a structured report the moment the session ends.
 
 ---
 
-## Executive Summary
+## The Business Problem
 
-The Primary Market Research Voice Agent is an autonomous AI interviewer that replaces human moderators in qualitative research. Respondents join through a browser link, select their microphone and speaker, and speak naturally — the agent listens, probes, adapts, and closes the interview on its own.
+Qualitative research is the most powerful tool in a researcher's kit — but it doesn't scale. A trained moderator can run three or four interviews a day. Recruiting, scheduling, briefing, conducting, transcribing, and coding takes weeks. Most companies skip it and rely on surveys that tell them *what* customers chose, never *why*.
 
-Researchers monitor every session live from a control room dashboard: watching topic coverage build in real time, reading transcripts as they form, and steering the interview by overriding the current topic at any moment. When the session ends, a structured transcript report is ready instantly.
+This platform removes every bottleneck between a research question and a structured insight.
 
-Multiple interviews aggregate into cross-interview analyses identifying consensus findings, divergent views, and common themes — delivered in minutes, not weeks.
+---
 
-The entire pipeline runs **locally and privately**. No audio, no transcripts, and no respondent data leave the machine.
+## What It Does
+
+A researcher enters their topics — brand perception, pricing sensitivity, purchase drivers, unmet needs — and clicks Start. The agent handles everything else:
+
+- Introduces itself naturally and begins the interview
+- Asks follow-up questions when answers are thin
+- Switches topics strategically as coverage builds
+- Manages time and urgency without the researcher's involvement
+- Generates a structured transcript report the moment the session ends
+
+The researcher watches live: topic coverage building, transcripts scrolling, completeness scoring. They can override the active topic at any moment or stop the interview instantly.
+
+Multiple completed interviews aggregate automatically into a cross-interview analysis: consensus findings, divergent views, and recurring themes — ready in minutes.
+
+---
+
+## Two Interview Channels
+
+### Voice — browser-based, real-time
+
+Respondents join via a browser link. No app download, no phone call. They speak; the agent listens, speaks back, and probes. The entire audio pipeline — voice activity detection, transcription, synthesis — runs locally. Nothing leaves the machine.
+
+Ideal for: scheduled research sessions, concept tests, in-depth interviews.
+
+### WhatsApp — asynchronous, at scale
+
+The researcher sends an invite to a respondent's WhatsApp number. The respondent answers whenever they have a moment — a message here, a voice note there. The agent advances the interview one turn per reply, picking up exactly where it left off regardless of how much time has passed. Sessions survive server restarts. A report is generated when the budget is exhausted or the respondent opts out.
+
+Ideal for: diary studies, distributed panels, hard-to-reach respondents, markets where WhatsApp is the primary communication channel.
+
+Both channels share the same LangGraph interview graph. Topic coverage logic, probing behavior, urgency management, and report generation are identical.
 
 ---
 
@@ -20,169 +50,113 @@ The entire pipeline runs **locally and privately**. No audio, no transcripts, an
 
 | Value Driver | Impact |
 |---|---|
-| **60–80% cost reduction** | No moderators to hire, brief, schedule, or debrief. Every interview runs autonomously at the same quality |
-| **Browser-native for respondents** | No app download, no phone call, no technical setup. Respondents join via a link and speak naturally |
-| **Eliminate interviewer bias** | Questions are generated from data — topic coverage gaps and conversation history — not personal judgment or leading phrasing |
-| **Real-time course correction** | Researchers see topic coverage build live and can override the active topic at any moment via the control room |
-| **Instant, structured output** | The transcript report is written the moment the interview ends — not after days of analyst work |
-| **Unlimited scale** | The same agent, the same quality, zero marginal staffing cost per additional interview |
-| **Full data privacy** | All voice processing (STT, TTS) and LLM inference run locally. Nothing is sent to third-party APIs |
+| **60–80% cost reduction** | No moderators to hire, brief, schedule, or debrief. Every session runs autonomously at consistent quality |
+| **Days to minutes** | Structured findings are ready the moment an interview ends — not after days of transcription and coding |
+| **Unlimited parallel sessions** | The same agent, the same quality, zero marginal cost per additional interview. Run 50 sessions simultaneously |
+| **Zero interviewer bias** | Questions are generated from coverage gaps and conversation history — not personal judgment or leading phrasing |
+| **Real-time course correction** | Researchers watch topic coverage build live and can override the agent's focus at any moment |
+| **Reach respondents where they are** | WhatsApp channel meets respondents on the channel they already use — no links to click, no apps to install |
+| **Async fits real schedules** | WhatsApp interviews complete over hours or days. Respondents answer between meetings, on commutes, at their own pace |
+| **Full data privacy (voice channel)** | All STT, TTS, and LLM inference run locally. No audio or transcript leaves the machine |
+
+---
+
+## Use Cases
+
+### Specialty Consumer Research
+Interview 30 pet food buyers about premium brand perception, ingredient trust, and pricing willingness in a single afternoon. The agent probes each respondent differently based on their answers. Aggregated findings identify which quality signals drive purchase and which price points trigger hesitation.
+
+### Post-Purchase Depth
+A customer completes an order. Within minutes, a WhatsApp interview invitation arrives — asking not "rate your experience 1–5" but "walk me through what drove you to choose us today." The agent probes switching triggers, comparison criteria, and unmet expectations. The result is a verbatim understanding of the purchase decision.
+
+### Concept and Pricing Tests
+Upload a brief and run 20 respondent interviews over 24 hours. The agent asks about willingness to pay, perceived value, and competitor comparisons — adjusting its probing based on each answer. Coverage gaps across the panel are visible in real time.
+
+### Win / Loss at Scale
+When a deal closes or is lost, the agent conducts a structured interview with the relevant stakeholder automatically. No rep self-reporting. Aggregated findings reveal which objections kill deals and which value props convert.
+
+### Churn Diagnosis
+When a customer goes dormant, a WhatsApp message opens a conversation: what changed, what alternatives they considered, what would have kept them. A dropout pattern — identified across 50 churned accounts — is more actionable than a cancellation dropdown.
+
+### Post-Support Resolution
+After a complex ticket is resolved, a 5-minute interview captures: was the resolution satisfactory, what could have been clearer, was there an underlying need the ticket didn't surface. Support teams receive product feedback with specific friction points named.
 
 ---
 
 ## How It Works
 
+### Voice channel
+
 ```
-Researcher                     Respondent (browser)
-Control Room ◄── live state ─── LiveKit Room ◄── speaks
-   │                                 │
-   └── topic override               VAD detects speech
-                                     │
-                              Whisper transcribes
-                                     │
-                              LLM evaluates coverage
-                                     │
-                              LLM generates next question
-                                     │
-                              KokoroTTS synthesizes
-                                     │
-                              Agent publishes audio ──► Respondent hears
+Researcher Control Room          Respondent Browser
+  topics, start, stop            joins via link, speaks
+        │                               │
+        └──── WebSocket ────────────────┤
+                                        │
+                    FastAPI Backend     │
+                    ├── REST API        │
+                    └── LiveKit Agent ──┤
+                          │
+                    Silero VAD (speech detection)
+                    Whisper STT (local transcription)
+                    LLM (LM Studio, local)
+                    KokoroTTS (local synthesis)
 ```
 
-### Interview Flow
+### WhatsApp channel
 
-1. **Researcher sets up** — Opens the Control Room, enters research topics and duration, clicks Start. Shares a browser link with the respondent.
-2. **Respondent joins** — Opens the link, selects microphone and speaker on the pre-join screen, clicks Join Interview. No app required.
-3. **Greeting** — The agent introduces itself and explains the session. The Speech Orb shows the agent is speaking (indigo, with expanding rings).
-4. **Question generation** — LLM analyzes conversation history, topic coverage gaps, and remaining time to generate the next question.
-5. **Listening** — The Speech Orb shifts to a soft grey pulse. Silero VAD (neural voice activity detection) listens. Short pauses are held — the agent does not interrupt mid-sentence.
-6. **Processing** — Animated thinking dots (`...`) appear while speech is transcribed (Whisper) and the next response is synthesized (KokoroTTS).
-7. **Probing** — If an answer was thin, the agent asks a targeted follow-up. After exhausting probing, it moves to uncovered topics.
-8. **Time management** — The agent tracks elapsed time and increases urgency as the budget runs low, shifting from exploration to ensuring remaining topics are covered.
-9. **Stop or natural close** — The researcher can stop the interview at any moment. A Markdown transcript is written immediately. On natural close, a closing statement is spoken first.
+```
+Researcher
+  kickoff_whatsapp.py (phone + topics)
+        │
+        ▼
+  Session created in SQLite
+  Freeform invite sent via Twilio
+        │
+        ▼ respondent replies START
+  First AI question generated + sent
+        │
+        ▼ respondent replies (text or voice note)
+  Webhook fires → background task
+  Checkpoint loaded from SQLite
+  Graph advances one turn
+  Next question sent
+        │
+        ▼ (loop, survives restarts)
+  Turn budget exhausted or graph ends
+  Report written to disk
+```
 
----
+### Interview intelligence (shared across both channels)
 
-## Capabilities
+Each turn, the LangGraph graph runs two LLM calls:
 
-### Voice & Audio
-- **WebRTC audio** via LiveKit — browser-native mic capture and speaker playback, no plugins
-- **Neural VAD** (Silero) with 1.5-second silence threshold — holds through natural pauses without cutting off respondents mid-sentence
-- **High-quality TTS** via KokoroTTS (MLX, local) — natural pacing and prosody; falls back to macOS `say` if unavailable
-- **Whisper STT** — local transcription, no data sent externally
-- **Echo suppression** — VAD is muted during TTS playback to prevent the agent's own voice from being queued as a respondent answer
-- **Device selection** — Respondents choose their microphone and speaker before joining; selections applied immediately on connect
+1. **Evaluator** — reads the respondent's answer, updates topic coverage status (unaddressed / partially covered / fully covered), scores completeness (0–100), and decides whether to probe or move on.
 
-### Interview Intelligence
-- **Dynamic question generation** — LLM adapts questions to each respondent's conversation history, not a fixed script
-- **Intelligent probing** — Detects shallow or incomplete answers and asks targeted follow-ups; switches topics when a respondent is exhausted on a subject
-- **Topic coverage tracking** — Monitors progress across all research topics with confidence scoring
-- **Strategic topic selection** — Prioritizes uncovered topics, balances turn counts, respects configurable priority ordering
-- **Graduated urgency** — Shifts tone and focus as time runs low (normal → caution → urgent → wrap-up)
-- **Configurable topic templates** — Define per-topic sub-questions, minimum turns, and priority order in YAML
+2. **Interviewer** — reads coverage status, time elapsed, probing directives, and conversation history to generate the next question. Urgency escalates automatically as the time or turn budget runs down.
 
-### Researcher Control Room
-- **Live topic coverage map** — Visual progress across all research areas, updated after each respondent turn
-- **Live transcription feed** — Full conversation as it happens, role-labelled (Interviewer / Respondent)
-- **Signal Strength gauge** — Animated circular score (0–100) reading response completeness and topic confidence; color-coded Low / Moderate / Good / Strong
-- **Urgency HUD** — Dual ring-and-bar timer showing elapsed vs. allocated minutes; ring color and pulse speed escalate through normal → caution → urgent → wrap-up
-- **Coverage Digest panel** — Slide-in sidebar triggered on conversation summary updates; topic status tiles (green fully covered / yellow partially covered / grey not started) with auto-collapse after 10 seconds
-- **Topic override** — Force the agent to focus on a specific topic at any moment
-- **Respondent link** — One-click share with the interview link next to the active interview ID
-- **Instant stop** — Stop Interview writes the transcript report immediately and shows a green confirmation banner
-
-### Speech Orb (Respondent UI)
-A real-time visual indicator that tells the respondent exactly what to do:
-
-| Orb State | Appearance | Meaning |
-|---|---|---|
-| **Speaking** | Indigo gradient, expanding rings | Agent is talking — listen |
-| **Thinking** | Grey, animated `...` dots | System is processing — wait |
-| **Listening** | Soft grey, breathing pulse | Respondent's turn — speak |
-| **Idle** | Static neutral grey | Interview not yet started |
-
-### Reporting
-- **Instant Markdown transcript** — Written the moment the interview ends or is stopped; includes topic coverage status and full conversation
-- **Executive summary** — Auto-generated section capturing the key decision drivers and findings from the respondent's answers
-- **Key quotes** — Verbatim pull-quotes from the respondent extracted directly into the report
-- **Unanswered / follow-up items** — Topics or probes the respondent did not address, flagged explicitly for analyst review
-- **Aggregated cross-interview report** — Consensus findings, divergent views, common themes across multiple sessions
-- **JSON export** — Machine-readable parallel to the Markdown for downstream analysis pipelines
+Coverage never downgrades. Probing is graded — thin answers get direct follow-ups, partial answers get gentle ones, adequate answers move the conversation forward.
 
 ---
 
-## Capturing Customer Insights After Interactions
+## Researcher Control Room
 
-Beyond planned market research studies, this platform is purpose-built for **capturing qualitative insight at any customer touchpoint** — where traditional surveys collect ratings but miss the reasoning behind them.
+The web dashboard gives researchers a live view of every voice session:
 
-### Post-Purchase Depth
-A customer completes an order. Within minutes, an automated interview invitation lands — asking not "rate your experience 1-5" but "walk me through what drove you to choose us today." The agent probes for: switching triggers, comparison criteria, confidence moments, and unmet expectations. The result is a verbatim understanding of the purchase decision — not a satisfaction score.
-
-**Ideal for:** e-commerce, SaaS trial conversion, high-consideration B2B purchases.
-
-### Post-Onboarding Discovery
-Three days after a new customer completes onboarding, the agent conducts a 10-minute interview: What did they find confusing? What was missing? What would they tell a colleague? Structured findings are available to the customer success team before the week-one check-in call — with specific friction points identified by name.
-
-**Ideal for:** SaaS platforms, financial products, enterprise software.
-
-### Churn Prevention Signal
-When a customer cancels or goes dormant, an interview captures the real reason — not a dropdown selection. The agent probes around: what changed, what competitors were considered, what would have kept them. Aggregated across multiple churned accounts, this reveals which failure modes are systematic.
-
-**Ideal for:** subscription businesses, membership organizations, recurring revenue models.
-
-### Post-Support Resolution
-After a complex support ticket is resolved, a 5-minute interview captures: was the resolution satisfactory, what could have been clearer, was there an underlying need the ticket didn't surface? Support teams receive actionable product feedback, not just a thumbs-up/thumbs-down rating.
-
-**Ideal for:** any business with a support team, especially where tickets reveal product gaps.
-
-### Event and Content Feedback
-After a webinar, conference session, or content download, an interview goes deeper than an NPS survey: What resonated? What was missing? What action will you take? This turns passive content consumption into structured insight — identifying which messages land and which fall flat.
-
-**Ideal for:** B2B marketing, demand generation, event teams.
-
-### Win/Loss Analysis at Scale
-When a deal closes or is lost, the agent conducts a structured win/loss interview with the relevant stakeholder. No more relying on reps to self-report. Aggregated findings reveal consistent patterns: which objections kill deals, which competitor is taking accounts, which value props convert.
-
-**Ideal for:** B2B sales organizations, revenue operations.
-
-### Employee and Team Pulse
-Quarterly employee pulse interviews — structured around engagement, manager effectiveness, and growth — surface the reasoning behind scores that aggregate surveys flatten. Researchers review aggregated findings with specific topic coverage and verbatim themes, not just average ratings.
-
-**Ideal for:** HR, people operations, culture programs.
-
-### What the Agent Produces After Every Interaction
-
-Regardless of the touchpoint, every completed interview generates the same structured output immediately:
-
-| Output | Content |
+| Panel | What it shows |
 |---|---|
-| **Executive summary** | 2–3 sentence synthesis of the respondent's core position and key drivers |
-| **Topic findings** | Per-topic narrative of what was said, how completely, and with what confidence |
-| **Key quotes** | Verbatim pull-quotes extracted from the transcript — ready for slide decks and reports |
-| **Unanswered items** | Topics the respondent didn't reach — flagged for follow-up or next-round research |
-| **Coverage status** | Per-topic: fully covered / partially covered / not started |
-| **Aggregated view** | When multiple sessions run, cross-interview consensus and divergent patterns |
-
----
-
-## Commercialization Opportunities
-
-| Opportunity | Description |
-|---|---|
-| **Product research** | Replace focus groups for concept validation. Interview 20–30 target users autonomously — structured findings in hours instead of weeks |
-| **Pricing studies** | Conduct willingness-to-pay interviews at scale. Track pricing sensitivity across segments, surface optimal price points and value drivers |
-| **Brand perception** | Map brand associations and positioning gaps. Compare perceived versus intended identity across respondent segments |
-| **Competitive intelligence** | Understand how respondents frame competitive choices. Surface unmet needs, switching triggers, and competitor perception |
-| **Concept testing** | Validate messaging, packaging, or positioning. Iterate based on live coverage data across multiple concepts |
-| **Customer discovery** | Replace 1:1 discovery calls for early-stage products. Interview 50+ prospects to identify patterns before committing to a roadmap |
-| **Post-interaction capture** | Automate qualitative insight collection at every customer touchpoint — purchase, onboarding, support resolution, churn |
-| **Win/loss program** | Scale structured win/loss interviews without interviewer bandwidth limits |
+| **Topic Coverage Map** | Per-topic status tiles: grey (not started), amber (partial), green (covered) with confidence score |
+| **Transcription Feed** | Full conversation scrolling in real time, role-labelled |
+| **Signal Strength Gauge** | Animated 0–100 score: response completeness × topic confidence |
+| **Urgency HUD** | Ring + bar timer; color and pulse escalate normal → caution → urgent → wrap-up |
+| **Coverage Digest** | Slide-in summary panel that auto-appears when the agent summarizes covered topics |
+| **Speech Orb** | Respondent sees: indigo = agent speaking, dots = thinking, grey pulse = listening |
+| **Topic Override** | Force the agent to any topic at any moment |
+| **Instant Stop** | Stops interview and writes report in under 1 second |
 
 ---
 
 ## Architecture
-
-The backend is a FastAPI server exposing REST and WebSocket endpoints. Interview audio runs through LiveKit WebRTC — the agent joins the same room as the respondent as a participant, subscribing to the respondent's microphone track and publishing TTS audio. The LangGraph-compiled interview graph drives the conversation state across turns.
 
 ```
 Researcher Browser               Respondent Browser
@@ -196,47 +170,86 @@ Researcher Browser               Respondent Browser
                      FastAPI Backend (port 8000)
                      ├── REST: /api/interviews/livekit
                      ├── WS:  /ws/researcher/{id}
-                     └── LiveKit Agent (livekit_agent.py)
-                                   │
-                            LiveKit Server (port 7880)
-                            ┌──────┴──────┐
-                       Silero VAD    WebRTC Audio
-                       Whisper STT
+                     ├── LiveKit Agent (livekit_agent.py)
+                     └── WhatsApp Webhook (/api/webhooks/twilio/whatsapp)
+                                   │                    │
+                            LiveKit Server       Twilio / WhatsApp
+                            (port 7880)          (async turns)
+                            ┌──────┴──────┐            │
+                       Silero VAD    WebRTC Audio  SQLite checkpoint
+                       Whisper STT               (AsyncSqliteSaver)
                        KokoroTTS
                        LangGraph LLM
 ```
 
-### Frontend Component Map
+### Key Files
 
-| Component | Purpose |
+| File | Purpose |
 |---|---|
-| `ControlRoom.tsx` | Researcher dashboard — topics input, start/stop, live state |
-| `RespondentView.tsx` | Respondent interview room — LiveKit audio, Speech Orb |
-| `RespondentLanding.tsx` | Pre-join flow — device selection, session ID entry |
-| `SpeechOrb.tsx` | 4-state animated orb: speaking / thinking / listening / idle |
-| `TopicCoverageMap.tsx` | Per-topic progress visualization in researcher view |
-| `TranscriptionFeed.tsx` | Live transcript scrolling feed, role-labelled |
-| `CompletenessScore.tsx` | Animated circular gauge — signal strength 0–100 |
-| `UrgencyHUD.tsx` | Ring + bar timer with urgency-driven color and pulse |
-| `CoverageDigest.tsx` | Slide-in sidebar — topic status tiles + conversation summary |
-| `InterviewControls.tsx` | Start / Stop interview buttons wired to backend |
-| `ConnectionStatus.tsx` | WebSocket connection health indicator |
+| `src/api/server.py` | FastAPI app factory, CORS, routers |
+| `src/api/livekit_agent.py` | LiveKit agent: VAD, STT, TTS pipeline |
+| `src/graph.py` | LangGraph compiled interview graph |
+| `src/nodes.py` | Graph nodes: interviewer, evaluator, router |
+| `src/schema.py` | InterviewState TypedDict and Pydantic models |
+| `src/channels/whatsapp/turn_engine.py` | WhatsApp turn-by-turn graph advancement |
+| `src/channels/whatsapp/webhook.py` | Twilio webhook: signature validation, dedup, fast-ack |
+| `src/channels/whatsapp/sender.py` | Outbound: freeform and template messages |
+| `src/persistence/checkpointer.py` | AsyncSqliteSaver singleton (WAL mode) |
+| `src/persistence/wa_sessions.py` | Session lifecycle registry |
+| `scripts/kickoff_whatsapp.py` | CLI: create session + send invite to a phone |
+| `frontend/src/pages/ControlRoom.tsx` | Researcher dashboard |
+| `frontend/src/pages/RespondentView.tsx` | Respondent interview UI |
 
-Full technical implementation details are in [plan.md](plan.md). LangGraph architecture is in [docs/langgraph-arch-guide.md](docs/langgraph-arch-guide.md).
+---
+
+## How to Run
+
+```bash
+# 1. LiveKit server (voice channel only)
+./start-livekit.sh
+
+# 2. FastAPI backend
+uvicorn src.api.server:create_app --factory --host 0.0.0.0 --port 8000 --reload
+
+# 3. React frontend
+cd frontend && npm run dev
+
+# 4. WhatsApp: run kickoff for a respondent
+python3 scripts/kickoff_whatsapp.py +34666278061
+
+# Run tests
+python3 -m pytest tests/ --timeout=120 -q
+```
+
+### Environment Variables (`.env`)
+
+| Variable | Purpose |
+|---|---|
+| `LM_STUDIO_URL` | OpenAI-compatible LLM endpoint |
+| `DEFAULT_TOPICS` | Comma-separated default research topics |
+| `WHATSAPP_CHANNEL_ENABLED` | Enable WhatsApp channel (`true`/`false`) |
+| `WHATSAPP_MODE` | `echo` (sandbox test) or `interview` (live) |
+| `WHATSAPP_INVITE_TEXT` | Freeform invite copy; `{topics}` substituted |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | Twilio credentials |
+| `TWILIO_WHATSAPP_FROM` | Sender number e.g. `whatsapp:+14155238886` |
+| `PUBLIC_BASE_URL` | Public HTTPS URL for Twilio webhook |
+| `CHECKPOINT_DB_PATH` | SQLite checkpoint path (default: `./data/checkpoints.sqlite`) |
+| `WHATSAPP_QUIET_HOURS` | Block template sends (`HH-HH`, e.g. `22-08`) |
+| `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | LiveKit credentials |
+| `WHISPER_BIN` / `WHISPER_MODEL` | Local Whisper STT |
+| `TTS_VENV_PYTHON` / `TTS_HELPER` | KokoroTTS subprocess |
 
 ---
 
 ## Status
 
-**176 tests passing** (unit, integration, and full E2E with LiveKit). The system is production-ready for local deployment:
+**189 tests passing** — unit, integration, and full E2E (voice + WhatsApp).
 
-- Browser-based respondent interface with pre-join device setup
-- Researcher control room with live transcription, topic override, signal strength gauge, and urgency HUD
-- Coverage Digest panel with auto-collapsing topic tiles and conversation summary
-- Instant transcript report on interview stop — including executive summary, key quotes, and unanswered items
-- Neural VAD with 1.5s silence threshold for natural conversation
-- Full echo suppression between TTS and mic capture
-- All voice processing and LLM inference running locally
+**Voice channel:** production-ready for local deployment. Browser-based respondent interface with pre-join device setup, researcher control room with live transcription and topic override, instant transcript report on stop.
+
+**WhatsApp channel:** sandbox-validated. Turn-by-turn async interview with SQLite persistence, freeform invite, text and voice-note input, per-phone serialized concurrency, idempotent webhook, quiet-hours guard.
+
+Full technical detail: [plan.md](plan.md) · LangGraph internals: [docs/langgraph-arch-guide.md](docs/langgraph-arch-guide.md)
 
 ---
 

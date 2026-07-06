@@ -80,6 +80,18 @@ python3 -m pytest tests/ --timeout=90 -q
 | `LM_STUDIO_URL` | OpenAI-compatible LLM endpoint | `http://127.0.0.1:1234/v1` |
 | `VAD_SILENCE_DURATION` | Silence before END_OF_SPEECH (seconds) | `1.5` |
 | `VAD_MIN_SPEECH` | Min speech duration (seconds) | `0.2` |
+| `WHATSAPP_CHANNEL_ENABLED` | Enable WhatsApp async channel | `false` |
+| `WHATSAPP_MODE` | `echo` = echo bot; `interview` = full graph | `echo` |
+| `TWILIO_ACCOUNT_SID` | Twilio account identifier | required |
+| `TWILIO_AUTH_TOKEN` | Twilio signing secret (never logged or rendered) | required |
+| `TWILIO_WHATSAPP_FROM` | Sender number e.g. `whatsapp:+14155238886` | required |
+| `TWILIO_INVITE_CONTENT_SID` | Approved template SID for interview invite | required |
+| `TWILIO_NUDGE_CONTENT_SID` | Approved template SID for idle nudge | required |
+| `PUBLIC_BASE_URL` | Public HTTPS URL for Twilio webhook (ngrok/cloudflared) | required |
+| `CHECKPOINT_DB_PATH` | SQLite checkpoint file path | `./data/checkpoints.sqlite` |
+| `WHATSAPP_QUIET_HOURS` | Range when template sends are blocked (`HH-HH`) | `22-08` |
+| `WHATSAPP_ACCEPT_VOICE_NOTES` | Transcribe inbound voice notes via Whisper | `true` |
+| `WHATSAPP_DEBOUNCE_SECONDS` | Window to concatenate rapid multi-message answers | `8` |
 
 ---
 
@@ -98,14 +110,14 @@ These phases built the core interview logic that the web layer wraps. All are **
 | 10–11 | Voice stop command; VAD endpointing fixes (hysteresis, adaptive noise floor) |
 | 12–13 | Coverage evaluator improvements; error handling; LLM retry logic (async exponential backoff) |
 | 14 | `MemorySaver` checkpointing; annotated state with LangGraph reducers; actual elapsed-time tracking |
-| 15–16 | Smart topic selection; structured probing; graduated urgency; VAD config consolidation |
+| 15–16 | Smart topic selection; structured probing; graduated urgency (voice-channel-only — WhatsApp uses turn/deadline budgets per Phase 40c); VAD config consolidation |
 | 17 | 176 unit tests; structured logging; critical bug fix (interviews stopping after 2 turns); speech detection fix |
 | 18–19 | Multi-interview aggregation; closing statement; interview flow robustness (probe-limit → topic switch) |
 | 20–21 | YAML topic templates; per-topic `min_turns`; semantic coverage matching via `sentence-transformers` |
 | 22–23 | LangGraph integration tests; closing statement spoken; 3/4 coverage threshold |
 | 24 | Sliding-window history context; periodic LLM summarization |
 | 25–27 | Voice stop command ("stop interview"); JSON report export; per-user VAD calibration |
-| 28 | SQLite checkpoint persistence design (not activated by default — uses `MemorySaver`) |
+| 28 | SQLite checkpoint persistence design (not activated by default — uses `MemorySaver`) → **superseded by Phase 40a** (hard prerequisite for async WhatsApp turns) |
 | 29–34 | Topic transition phrases; warm-up question; nuanced completeness scoring; async retry; semantic matching |
 
 **Key architectural decisions from this phase:**
@@ -213,6 +225,7 @@ State broadcast message was missing `{"type": "state", ...}` wrapper. Frontend h
 | 2 — LiveKit connectivity | Room connect, 2-participant visibility, audio track publish | Yes |
 | 3 — Agent audio pipeline | TTS synthesis, AudioSource publish, Silero VAD | Yes |
 | 4 — Full interview turn | Agent + Python-simulated respondent, greeting audio | Yes |
+| 5 — WhatsApp multi-turn | Full async interview via `wa_simulator`; all personas; server-restart resume; modality mix; dedup; 3 concurrent respondents | No (simulator) |
 
 **Test infrastructure fixes:**
 - `asyncio_default_test_loop_scope = session` — shared event loop prevents livekit-rtc Rust FFI from dispatching to closed loops
@@ -394,13 +407,355 @@ After the greeting TTS finished, the code called `broadcast_state(snapshot)` whi
 
 ---
 
+## WhatsApp Async Channel (Phases 40a–40g)
+
+**Privacy tiers:** Voice channel = fully local (LLM inference local, WebRTC audio stays on-device). WhatsApp channel = local LLM inference + third-party transport (Twilio/Meta handle message delivery). No interview content sent to Twilio beyond the text of questions and answers.
+
+**Channel design (locked):** Interviewer output is text-only (no outbound TTS in v1). Respondent input is text and/or voice notes (transcribed via existing Whisper pipeline). Modality and response latency are recorded per turn as engagement signals. The LangGraph interview graph is shared with voice and must not fork — all channel differences live in adapters, config, and prompts.
+
+The full engineering spec, test gates, and sandbox-setup checklist are in `whatsapp_channel_plan_v2.md`.
+
+---
+
+### Phase 40a — Durable state foundation & session registry
+
+**Status: COMPLETED**
+
+**Goal:** Interviews survive process restarts and resume per-turn by `interview_id`. Absorbs Phase 28 (SQLite checkpointing) as a hard prerequisite.
+
+**What was built:**
+- `src/persistence/checkpointer.py` — `AsyncSqliteSaver` singleton, WAL mode via `setup()`, lazy async init, `close_async_checkpointer()` for shutdown/tests
+- `src/persistence/wa_sessions.py` — `WASessionRepository` with `wa_sessions` table, partial unique index (one active row per phone), full lifecycle transitions, `touch_inbound/outbound`, `increment_turn`
+- `scripts/migrate_40a.py` — idempotent: creates `data/`, LangGraph checkpoint tables, `wa_sessions` table; safe to re-run
+- `data/checkpoints.sqlite` — live database confirmed WAL mode
+- `langgraph-checkpoint-sqlite>=3.1.0`, `aiosqlite>=0.22.0` added to `requirements.txt`
+- Voice path (`_build_checkpointer`) unchanged — still returns `MemorySaver`
+
+**Test gate: 7/7 PASSED** (`tests/test_persistence.py`) — checkpoint roundtrip (3 turns → new saver instance → turn 4), subprocess restart (no shared memory), one-active-per-phone (IntegrityError on dup), illegal-transition (ValueError), turn tracking, voice regression, module importability. 119 pre-existing tests green.
+
+---
+
+### Phase 40b — Twilio ingress/egress (no graph yet)
+
+**Status: COMPLETED**
+
+**Goal:** Secure, idempotent webhook in; template-aware sender out. Verified with echo bot before any interview logic.
+
+**What was built:**
+- `src/channels/whatsapp/config.py` — `WhatsAppConfig` dataclass, `load_config()`, `validate_if_enabled()`, quiet-hours parsing
+- `src/channels/whatsapp/db.py` — `WADatabase` with `wa_inbound_dedup` (idempotency) and `wa_outbound_log` (delivery tracking) tables
+- `src/channels/whatsapp/sender.py` — `WhatsAppSender` with `send_freeform`, `send_template`, `send`; `split_text()` (sentence-boundary), `in_quiet_hours()`, `WindowClosedError`, `QuietHoursError`
+- `src/channels/whatsapp/webhook.py` — `handle_inbound` (signature validation, dedup, abuse guard, fast ack + background task), `handle_status_callback`, echo mode handler
+- `src/channels/whatsapp/__init__.py` — package marker
+- `src/api/server.py` — WhatsApp router included when channel enabled
+
+**Test gate: 21/21 PASSED** (`tests/test_whatsapp_40b.py`) — signature valid/invalid/missing/bypass, dedup double-post, abuse guard, echo reply, window routing (open/closed), long message split, split spacing, quiet hours (blocks template/allows daytime/boundary/end/start/freeform), fast ack, status callback, config validation (fails when enabled+missing/passes when disabled).
+
+**Key components:**
+- `POST /api/webhooks/twilio/whatsapp` — `X-Twilio-Signature` validation, `wa_inbound_dedup` idempotency table, fast-ack + background task hand-off, abuse guard for unknown numbers
+- `src/channels/whatsapp/sender.py` — `send_freeform`, `send_template`, long-message splitting (≥3s spacing), quiet-hours guard keyed to `respondent_tz`
+- `POST /api/webhooks/twilio/status` — delivery tracking (`wa_outbound_log`)
+- `WHATSAPP_MODE=echo` for acceptance testing
+- `scripts/start-whatsapp-tunnel.sh` (ngrok/cloudflared) + `docs/sandbox-setup-checklist.md`
+
+**Twilio sandbox credentials (configured in `.env`):**
+- Account SID: `TWILIO_ACCOUNT_SID_PLACEHOLDER`
+- From number: `whatsapp:+14155238886`
+- Invite Content SID: `HXb5b62575e6e4ff6129ad7c8efe1f983e`
+
+**Test gate:** signature valid/invalid/missing, dedup double-post, abuse guard, window routing (frozen time), long message split, quiet hours, fast ack (<1s). Manual gate: echo round-trip from real phone.
+
+---
+
+### Phase 40c — Async turn engine (graph integration)
+
+**Status: COMPLETED**
+
+**Goal:** Each inbound advances the shared graph exactly one turn and replies. Turn budgets replace elapsed-time urgency (voice-channel-only behavior).
+
+**What was built:**
+- `src/channels/base.py` — `InterviewChannel` protocol: `name`, `advance_one_turn`, `create_session`, `opt_out`
+- `src/channels/whatsapp/turn_engine.py` — `TurnEngine`: keyword opt-out (STOP/BAJA), voice-note download + Whisper transcription, one graph step per turn, re-engagement recap (>4h gap), turn budget enforcement, per-phone asyncio lock, modality + latency recording
+- `src/channels/whatsapp/shaping.py` — `WhatsAppShaper`: markdown stripping, ≤1 question, ≤2 sentences, structural marker removal
+- `src/channels/whatsapp/webhook.py` — Updated `_process_inbound`: dispatches to `TurnEngine` when `WHATSAPP_MODE=interview`; handles START keyword for session activation
+- `src/channels/whatsapp/db.py` — Added `_path` attribute to `WADatabase` for test DB path propagation through background tasks
+- `src/persistence/wa_sessions.py` — No changes (used as-is)
+
+**Test gate: 38/38 PASSED** (`tests/test_whatsapp_40c.py`) — keyword opt-out (STOP/BAJA), graph advances one turn, turn budget exhausted, re-engagement recap injected, no recap for recent, voice note transcription, voice note failure fallback, message shaping (bold/backticks/italic/code/hrule/blockquote/list markers/numbered lists/limit questions/limit sentences/remove markers/full pipeline/short text), kickoff creates session, start activates session, start non-invited returns false, webhook dispatches interview, progress signal parity, drop-off logs coverage, voice regression (graph builds/default state), turn engine opt_out/no session, opt-out keywords/normal messages.
+
+**Key components:**
+
+**Goal:** Each inbound advances the shared graph exactly one turn and replies. Turn budgets replace elapsed-time urgency (voice-channel-only behavior).
+
+**Key components:**
+- `src/channels/base.py` — `InterviewChannel` protocol
+- `src/channels/whatsapp/turn_engine.py` — `handle_inbound`: keyword handling (STOP/BAJA opts out), voice-note download + Whisper transcription, one graph step per turn, re-engagement recap if gap > 4h, modality + latency recording
+- `src/channels/whatsapp/shaping.py` — channel prompt variant (no markdown, one `?`, ≤2 sentences) + post-processor
+- Normalized 0–1 **progress** signal: voice produces elapsed-time ratio, WhatsApp produces turn ratio — same graph node consumes both
+- Topics ordered by research priority (not conversational flow) so drop-off respondents still answer high-value questions first
+- `create_whatsapp_interview(topics, phone, budget)` kickoff → invite template → `active` on "START" reply
+
+**Test gate:** full scripted interview, voice-note turn, turn budget wrap-up, recap injection, STOP mid-interview, kickoff flow, message shaping, progress signal parity, drop-off logging, voice regression.
+
+---
+
+### Phase 40d — Researcher UI: WhatsApp dashboard
+
+**Status: PLANNED — not yet built. Current workaround: `scripts/kickoff_whatsapp.py` + direct SQLite queries (see `docs/user_manual.md` §4.8).**
+
+**Goal:** Give researchers a full web UI to manage WhatsApp interview campaigns — kickoff, monitor live progress, nudge dormant respondents, and read reports — without touching the command line or the database.
+
+---
+
+#### 40d-1 — Backend API
+
+New routes mounted at `/api/whatsapp/`:
+
+| Method | Path | Body / Query | Response |
+|---|---|---|---|
+| `GET` | `/api/whatsapp/sessions` | `?status=active,invited` | List of `WaSessionSummary` (see below) |
+| `POST` | `/api/whatsapp/kickoff` | `{phone, topics[], max_turns, respondent_tz}` | `{interview_id, status}` |
+| `POST` | `/api/whatsapp/sessions/{id}/nudge` | — | 200 or 409 (window open / quiet hours) |
+| `GET` | `/api/whatsapp/sessions/{id}` | — | Full session with transcript excerpt |
+| `GET` | `/api/whatsapp/sessions/{id}/report` | — | Report markdown + JSON |
+
+`WaSessionSummary` schema:
+```json
+{
+  "interview_id": "wa_abc123",
+  "phone_masked": "+34···061",
+  "status": "active",
+  "turn_count": 4,
+  "max_turns": 10,
+  "last_activity": "2 hours ago",
+  "modality_last": "voice_note",
+  "topic_coverage": { "brand perception": "partially_covered", ... }
+}
+```
+
+Phone masking rule: show country code + first 2 digits + `···` + last 3 digits. Raw E.164 never exposed in API responses.
+
+Nudge logic (mirrors existing sender):
+- Returns `409 { reason: "window_open" }` if the 24h messaging window is still active (respondent should reply — no need to nudge)
+- Returns `409 { reason: "quiet_hours" }` if current time is inside respondent's `WHATSAPP_QUIET_HOURS`
+- Otherwise sends the nudge template and returns 200
+
+**Files to create/modify:**
+- `src/api/whatsapp_routes.py` — new router
+- `src/api/server.py` — mount at `/api/whatsapp`
+
+---
+
+#### 40d-2 — WhatsApp Dashboard page (`/whatsapp`)
+
+New React route: `/whatsapp`
+
+```
+App.tsx additions:
+  <Route path="/whatsapp" element={<WhatsAppDashboard />} />
+```
+
+**Layout:**
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  WhatsApp Interviews              [+ New Interview]      │
+│  Filter: All ▼  |  Active ▼  |  Completed ▼             │
+├──────────────┬──────────────────────────────────────────┤
+│              │                                          │
+│  Session     │   Session Detail                        │
+│  List        │                                          │
+│              │   +34···061           active   4/10      │
+│  +34···061 ● │   Last reply: 2 hours ago  🎙 voice note │
+│  active  4/10│                                          │
+│  2h ago  🎙  │   Topic Coverage                        │
+│              │   [brand perception  ████░░  62%]        │
+│  +34···089 ○ │   [premium pricing   ██░░░░  34%]        │
+│  invited 0/8 │   [ingredient trust  ░░░░░░   0%]        │
+│  1d ago      │                                          │
+│              │   Transcript                             │
+│  +34···214 ✓ │   [Interviewer] When you browse pet...  │
+│  completed   │   [Respondent] I always check the...    │
+│  8/8  3d ago │   [Interviewer] What makes you trust... │
+│              │   [Respondent] Mostly reviews and...    │
+│              │                                    ↓    │
+│              │   [Nudge]  [View Full Report]            │
+└──────────────┴──────────────────────────────────────────┘
+```
+
+**Session list item:**
+- Phone (masked)
+- Status chip: green (active), amber (invited / awaiting), grey (completed), red (opted_out / expired)
+- Turn counter: `4 / 10`
+- Relative last activity: `2h ago`, `3d ago`
+- Modality badge on last turn: 💬 text / 🎙 voice note
+
+**Session detail panel (right side):**
+- Reuses `TopicCoverageMap` component (existing) — no orb, no urgency HUD, no signal gauge (those are voice-only)
+- Reuses `TranscriptionFeed` component (existing) — last 20 messages with role labels
+- **Nudge button** — disabled if window open or quiet hours (tooltip explains why); calls `POST /api/whatsapp/sessions/{id}/nudge`
+- **View Full Report** — opens the `.md` report in a new tab (only visible when `status === "completed"`)
+
+**New Interview modal (triggered by `[+ New Interview]`):**
+
+```
+Phone number (E.164):  [ +34666278061        ]
+Topics (one per line): [ specialty pet food  ]
+                       [ premium pricing     ]
+                       [ ingredient trust    ]
+Max turns:             [ 10 ▾ ]
+Timezone:              [ Europe/Madrid ▾ ]
+                       [Cancel]  [Send Invite]
+```
+
+On submit: calls `POST /api/whatsapp/kickoff`, adds new session to list, shows "Invite sent ✓" toast.
+
+**Auto-refresh:** session list polls `GET /api/whatsapp/sessions` every 30 seconds. Active sessions update turn count and last-activity without full page reload.
+
+**Files to create:**
+- `frontend/src/pages/WhatsAppDashboard.tsx` — main page
+- `frontend/src/components/WaSessionList.tsx` — left-panel session list
+- `frontend/src/components/WaSessionDetail.tsx` — right-panel detail
+- `frontend/src/components/WaNewInterviewModal.tsx` — kickoff modal
+
+**Files to modify:**
+- `frontend/src/App.tsx` — add `/whatsapp` route
+- `frontend/src/pages/RespondentLanding.tsx` — add "Researcher Dashboard" links (voice + WhatsApp)
+
+---
+
+#### 40d-3 — Navigation
+
+Add a top-level nav bar visible on researcher routes:
+
+```
+[Voice Control Room]   [WhatsApp Dashboard]   [Reports]
+```
+
+Or a simpler approach: add a "WhatsApp →" link on the existing Control Room header.
+
+---
+
+#### 40d-4 — Test gate
+
+- `GET /api/whatsapp/sessions` returns correct summary schema; phone masked correctly
+- `POST /api/whatsapp/kickoff` creates session, sends invite, returns `interview_id`
+- Nudge returns 409 when window open; 409 when quiet hours; 200 otherwise
+- E.164 validation rejects `+34abc`, `34666278061` (no plus), empty string
+- Frontend: session list renders with correct status chips and turn counters
+- Nudge button disabled state matches API 409 reason
+
+---
+
+### Phase 40e — Hardening & edge cases
+
+**Status: PLANNED**
+
+**Key components:**
+- Per-phone asyncio lock; `WHATSAPP_DEBOUNCE_SECONDS=8` concatenates rapid multi-message answers into one turn
+- Expiry sweeper (every 15 min): past `idle_expires_at` → `expired`, partial report, optional courtesy template; idempotent across multiple workers
+- Failure handling: Twilio send retry ×3 with backoff → `awaiting_respondent` + UI error; graph/LLM exception → checkpoint NOT advanced, clean retry on next inbound
+- PII minimization: phones hashed in reports/logs; raw E.164 only in `wa_sessions`; retention config purges dedup + outbound logs after N days
+
+**Test gate:** concurrent inbound same phone (serialized), debounce multi-message, sweeper expiry (frozen time, idempotent), send failure recovery (no lost/duplicated question), PII masking.
+
+---
+
+### Phase 40f — E2E test layer (Layer 5) & CI closure
+
+**Status: COMPLETED**
+
+**Goal:** Self-contained scenario suite proving the whole channel — zero Twilio dependency, deterministic.
+
+**What was built:**
+- `tests/e2e/wa_simulator.py` — helper: signed Twilio form payloads, `_Outbox` capture
+- `tests/test_whatsapp_40f.py` — 11 scenario tests using **real LM Studio** (no scripted LLM mocks):
+  - `test_happy_path` — kickoff → START → 2 turns, real AI questions verified non-empty
+  - `test_restart_midinterview` — 2 turns, singleton reset, 2 more turns; SQLite persists turn count
+  - `test_opt_out_mid_interview` — STOP → opted_out, no outbound reply
+  - `test_three_concurrent_phones` — 3 phones × 2 turns concurrently, no cross-contamination
+  - `test_duplicate_delivery` — same MessageSid processed once (idempotency)
+  - `test_mixed_modality` — text + voice note turns both increment counter
+  - `test_turn_budget_exhaustion` — budget exhausted → closing message + completed status
+  - `test_invalid_signature_rejected` — 403 on bad signature
+  - `test_unknown_phone_dropped` — abuse guard silently drops unknown phones
+  - `test_kickoff_session_state` — kickoff() creates invited session in DB
+  - `test_concurrent_same_phone_serialized` — per-phone lock serializes concurrent turns
+- `Makefile` with targets: `test-whatsapp-unit`, `test-whatsapp-e2e`, `test-whatsapp`, `test-all`
+- Pre-existing bug fixed: `test_kickoff_creates_session` in 40c needed `in_quiet_hours` mocked to not fail at night
+
+**Critical architectural fix during 40f:**
+- `listen_and_evaluate_node` was not picking up WhatsApp answers (always called the voice interface)
+- Added `_async_input: str | None` to `InterviewState`; when set, node skips all voice I/O
+- `_advance_graph` now compiles graph with `interrupt_after=["interviewer"]` — each `ainvoke` call runs exactly one interviewer turn (evaluate prior answer → generate next question → pause)
+- First call: fresh start, runs interviewer only (generates opening question)
+- Subsequent calls: resume with `{"_async_input": answer}`, runs evaluator then interviewer
+- `listen_and_evaluate_node` returns `"_async_input": None` to clear after use; avoids double-appending HumanMessage when using `add_messages` reducer
+- Report path uses `CHECKPOINT_DB_PATH` directory so tests writing to tmpdir don't fail
+
+**Test gate: 11/11 PASSED** (2 min, real LLM) — plus 77/77 WhatsApp unit total and 189/189 full suite (excluding LiveKit layers 2–4)
+
+---
+
+### Phase 40f — Post-review fixes (2026-07-06)
+
+**Status: COMPLETED**
+
+Two bugs found and fixed during first real-phone test (+34666278061):
+
+**Bug 1 — Double-invited transition in kickoff():**
+`WASessionRepository.create()` inserts with `status='invited'`. The subsequent `transition(interview_id, "invited")` raised `ValueError: Illegal transition 'invited' → 'invited'`, which was caught by the `except Exception:` block and logged as "Failed to send invite template" — hiding the real success. Fixed: removed the redundant `transition()` call from `kickoff()`.
+
+**Bug 2 — Hardcoded topics in `_build_graph_session()`:**
+`target_topics` was hardcoded to `["market entry strategy", "pricing sensitivity", "brand perception"]` regardless of what topics were passed to `kickoff()`. Fixed: `TurnEngine` now stores `_session_topics[interview_id] = topics` at kickoff time; `_build_graph_session()` reads from there (falls back to defaults on engine restart, where the checkpoint's stored state takes over).
+
+**Real-phone validation (2026-07-06 21:07 CEST):**
+- Invite template sent to +34666278061 → marked **read** within minutes
+- 3 interview turns completed with real LLM responses
+- Session persisted correctly in SQLite (`status=active`, `turn_count=3`)
+- Server: uvicorn + ngrok tunnel (https://unloved-chili-yeah.ngrok-free.dev)
+
+---
+
+### Phase 40f — Live-session bug fixes round 2 (2026-07-06)
+
+**Status: COMPLETED**
+
+Three more issues discovered during live sandbox testing:
+
+**Critical bug — interview always restarting from 0 (`get()` vs `aget()`):**
+`_advance_graph()` called `checkpointer.get(config)` (synchronous) on an `AsyncSqliteSaver` instance. This raises `InvalidStateError: Synchronous calls to AsyncSqliteSaver are only allowed from a different thread` — caught silently by `except Exception: pass`. Result: `previous` was always `None`, `is_fresh` was always `True`, every reply restarted the interview from turn 0. Fixed: `await checkpointer.aget(config)`.
+
+**Invite template — "Your appointment" copy replaced with freeform:**
+The Twilio sandbox template (HXb5b62575e6e4ff6129ad7c8efe1f983e) had appointment-reminder copy the researcher cannot control. Added `WHATSAPP_INVITE_TEXT` to `WhatsAppConfig`; when set, `kickoff()` sends a freeform message instead of the template. Default: `"Hi! We're doing a quick research chat about {topics} — would love your take. Reply *START* whenever you're ready (takes about 5 min). Reply STOP to opt out."` Topics substituted via `{topics}` placeholder. Template path preserved for production (outbound outside 24h window).
+
+**Opt-out keywords — Twilio TCPA intercept documented:**
+`STOP`, `STOPALL`, `UNSUBSCRIBE`, `CANCEL`, `END`, `QUIT` are intercepted by Twilio/carriers at the TCPA compliance layer before our webhook fires, unsubscribing the number from the sandbox sender. Added explanatory comment; added `salir` as the recommended sandbox test word (triggers only our handler, not Twilio's carrier-level intercept). Removed duplicate `"adios"` entry.
+
+**Test gate:** 59/59 unit (40b + 40c) pass. All 189/189 suite pass.
+
+---
+
+### Phase 40g — Production readiness (parallel track, start at 40a)
+
+**Status: PLANNED — long lead time, start immediately**
+
+- Meta/WhatsApp Business approval: WABA verification + registered sender via Twilio Self Sign-up (multi-week critical path)
+- Template submissions: invite, nudge, courtesy-expiry in ES + EN; map approved ContentSids to env vars
+- Production number + permanent public URL replacing the dev tunnel; signature validation re-verified
+- `docs/production-cutover.md`: env diff sandbox→prod, template SID swap, opt-in evidence storage, rate/quality tier monitoring
+
+**Execution order:** 40a → 40b → 40c → 40d ∥ 40e → 40f. 40g runs in parallel from day one. Voice regression suite runs at the end of every phase.
+
+---
+
 ## Known Limitations & Future Work
 
 | Area | Current state | Potential improvement |
 |---|---|---|
 | Report generation | Markdown transcript from `_write_report()` | Integrate with full LangGraph `generate_report_node` for executive summary |
-| WhatsApp interface | Designed (Phase 40), not implemented | Async interview via WhatsApp messages |
-| SQLite checkpointing | Designed (Phase 28), using `MemorySaver` | Disk-backed for crash recovery across restarts |
+| WhatsApp interface | Planned — see Phases 40a–40g below | Full async interview channel via Twilio |
+| SQLite checkpointing | Absorbed into Phase 40a as hard prerequisite | Required for per-turn async resume across restarts |
 | Closing statement on stop | Skipped for instant stop UX | Could play async without blocking HTTP response |
 | LLM on cloud | LM Studio local only | Add `OPENAI_API_KEY` path for hosted models |
 | Multi-interview aggregation | CLI only (`--aggregate`) | Surface in researcher dashboard |

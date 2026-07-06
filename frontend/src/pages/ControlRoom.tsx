@@ -19,7 +19,7 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
   const [starting, setStarting] = useState(false)
   const [stopped, setStopped] = useState(false)
   const [reportPath, setReportPath] = useState<string | null>(null)
-  const [topicsInput, setTopicsInput] = useState('pricing sensitivity, brand perception, market entry strategy')
+  const [topicsInput, setTopicsInput] = useState('specialty pet food brand perception, premium pricing willingness, natural ingredient trust, purchase decision drivers')
   const [durationMins, setDurationMins] = useState(60)
 
   const navigateRef = useRef(navigate)

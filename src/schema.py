@@ -138,6 +138,10 @@ class InterviewState(TypedDict, total=False):
     topic_transition_text: str | None
     """A natural-language transition cue shown to the respondent on topic switches (Phase 36)."""
 
+    _async_input: str | None
+    """Pre-injected respondent answer for async channels (WhatsApp). When set, listen_and_evaluate_node
+    skips all voice I/O and uses this string directly. Cleared after use. None = voice channel."""
+
 
 # ---------------------------------------------------------------------------
 # Pydantic models for the Coverage Evaluator

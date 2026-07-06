@@ -51,6 +51,7 @@ def _default_state(topics: list[str], time_mins: float, report_path: str | None 
         "topic_confidence": {},  # Phase 21: per-topic confidence scores
         "_template": template,  # Phase 20: interview template
         "conversation_summary": "",  # Phase 24: sliding window summary
+        "_async_input": None,  # Phase 40c: WhatsApp pre-injected response (None = voice channel)
     }
 
 
@@ -60,11 +61,12 @@ def _get_elapsed_mins(start_time: float) -> float:
 
 
 def _build_checkpointer():
-    """Build a LangGraph checkpointer for state persistence (Phase 14a).
+    """Build a LangGraph checkpointer for state persistence.
 
-    Uses MemorySaver (in-memory). SqliteSaver requires the separate
-    ``langgraph-checkpoint-sqlite`` package — add it to enable disk-backed
-    checkpointing via the ``CHECKPOINTER_PATH`` env var.
+    Voice path: always MemorySaver (in-memory, no change).
+    WhatsApp path (Phase 40c+): uses src.persistence.checkpointer.get_async_checkpointer()
+    directly — do not call this function from async turn-engine code.
+    Migration of voice to sqlite is a separate commit, gated on Phase 40a tests.
     """
     from langgraph.checkpoint.memory import MemorySaver
     logger.debug("Using MemorySaver checkpointer (in-memory)")

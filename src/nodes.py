@@ -788,28 +788,39 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
     event loop is not blocked during audio operations.
     """
     logger.debug("[NODE] listen_and_evaluate_node entered, utterance=%s", state.get("last_interviewer_utterance", "")[:50] if state.get("last_interviewer_utterance") else "None")
-    voice = get_voice_interface()
     utterance = state.get("last_interviewer_utterance", "")
 
-    # 1. Speak the interviewer's utterance (async — streaming TTS)
-    logger.debug("[NODE] speak_async: %s", utterance[:80])
-    if utterance:
-        await voice.speak_async(utterance)
-        logger.debug("[NODE] speak_async completed")
+    # Phase 40c: async channel (WhatsApp) pre-injects the respondent's answer.
+    # When _async_input is set (even empty string), skip all voice I/O.
+    async_input = state.get("_async_input")
+    if async_input is not None:
+        user_response = async_input
+        logger.debug("[NODE] async channel: using pre-injected response len=%d", len(user_response))
+        if not user_response:
+            user_response = "(no response)"
+    else:
+        voice = get_voice_interface()
 
-    # Phase 10: check if stop was requested during TTS playback
-    if is_stop_requested():
-        print("\n[Stop] Interview interrupted during speech — generating report.")
-        return {
-            "next_step": "end",
-            "last_user_response": "(interrupted)",
-            "conversation_history": state.get("conversation_history", []),
-        }
+        # 1. Speak the interviewer's utterance (async — streaming TTS)
+        logger.debug("[NODE] speak_async: %s", utterance[:80])
+        if utterance:
+            await voice.speak_async(utterance)
+            logger.debug("[NODE] speak_async completed")
 
-    # 2. Listen for user response (async — VAD + Whisper)
-    # Phase 25: voice interface may trigger stop_interview() during transcription
-    # (via voice command detection + confirmation flow).
-    user_response = await voice.listen_and_transcribe_async()
+        # Phase 10: check if stop was requested during TTS playback
+        if is_stop_requested():
+            print("\n[Stop] Interview interrupted during speech — generating report.")
+            return {
+                "next_step": "end",
+                "last_user_response": "(interrupted)",
+                "conversation_history": state.get("conversation_history", []),
+                "_async_input": None,
+            }
+
+        # 2. Listen for user response (async — VAD + Whisper)
+        # Phase 25: voice interface may trigger stop_interview() during transcription
+        # (via voice command detection + confirmation flow).
+        user_response = await voice.listen_and_transcribe_async()
 
     # Show STT result for interviewer validation
     if user_response:
@@ -1000,9 +1011,14 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         else:
             old_confidence[topic] = score
 
-    # 8. Add user response to history
+    # 8. Add user response to history.
+    # For async channels (_async_input was set), the HumanMessage was already
+    # appended via the add_messages reducer when ainvoke was called with
+    # {"conversation_history": [HumanMessage(...)]}. Avoid double-appending.
     updated_history = list(state.get("conversation_history", []))
-    updated_history.append(HumanMessage(content=user_response))
+    if async_input is None:
+        # Voice channel: append here (voice interface provided the response)
+        updated_history.append(HumanMessage(content=user_response))
 
     # Phase 24: Periodic summarization — condense oldest turns outside the window
     new_summary = state.get("conversation_summary", "")
@@ -1059,6 +1075,7 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         "topic_confidence": old_confidence,  # Phase 21
         "conversation_summary": new_summary,  # Phase 24
         "topic_transition_text": topic_transition_text,  # Phase 36
+        "_async_input": None,  # Phase 40c: clear after use so next resume starts fresh
     }
 
 

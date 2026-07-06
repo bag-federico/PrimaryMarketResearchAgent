@@ -73,6 +73,7 @@ The entire graph shares a single `TypedDict, total=False` state with `Annotated`
 | `conversation_summary` | `str` | Running topic-level summary of conversations outside the sliding window (Phase 24) |
 | `previous_topic` | `str \| None` | The topic covered in the immediately preceding turn (Phase 29) |
 | `topic_transition_text` | `str \| None` | A natural-language transition cue shown to the respondent on topic switches (Phase 36) |
+| `_async_input` | `str \| None` | Pre-injected respondent answer for async channels (WhatsApp). When set, `listen_and_evaluate_node` skips all voice I/O and uses this string directly. `None` = voice channel. Cleared after use. |
 
 ### Reducers
 
@@ -736,3 +737,160 @@ The respondent's `SpeechOrb` and researcher's agent status indicator both update
 | `WHISPER_MODEL` | Path to Whisper `.bin` model file |
 | `TTS_VENV_PYTHON` | Python interpreter in `tts_venv` (has KokoroTTS installed) |
 | `TTS_HELPER` | Path to `tts_helper.py` |
+
+---
+
+## 10. WhatsApp Async Channel (Phases 40a–40f)
+
+The WhatsApp channel reuses the same LangGraph interview graph as the voice channel, with three architectural adaptations: durable checkpoint persistence, per-turn graph interruption, and a new `_async_input` bypass for voice I/O.
+
+### 10.1 Core design principle
+
+> One inbound WhatsApp message = one interviewer turn.
+
+The graph pauses after every `interviewer_node` execution using `interrupt_after=["interviewer"]`. Each `ainvoke` call either starts the graph fresh (opening question) or resumes it from the last checkpoint (evaluate prior answer → generate next question → pause again).
+
+```
+First call (is_fresh = True):
+  interviewer_node → [PAUSE] → checkpoint saved
+  → opening question returned
+
+Subsequent calls (is_fresh = False):
+  resume with _async_input = respondent_answer
+  listen_and_evaluate_node (skips all voice I/O) → evaluates answer
+  interviewer_node → [PAUSE] → checkpoint saved
+  → next question returned
+```
+
+### 10.2 `_async_input` field
+
+`InterviewState` carries a `_async_input: str | None` field. When set, `listen_and_evaluate_node` uses it directly instead of calling `voice.speak_async()` and `voice.listen_and_transcribe_async()`. The field is cleared to `None` at the end of the node so it does not persist into the checkpoint.
+
+```python
+async_input = state.get("_async_input")
+if async_input is not None:
+    user_response = async_input          # WhatsApp path: skip all voice I/O
+else:
+    await voice.speak_async(utterance)   # Voice path
+    user_response = await voice.listen_and_transcribe_async()
+```
+
+For async channel turns, `HumanMessage(content=respondent_input)` is appended to `conversation_history` at `ainvoke` call time via the `add_messages` reducer. The node therefore skips the append to avoid double-adding the same message.
+
+### 10.3 Checkpoint persistence (`AsyncSqliteSaver`)
+
+The voice channel uses `MemorySaver` (in-process, lost on restart). The WhatsApp channel uses `AsyncSqliteSaver` backed by a WAL-mode SQLite file — so interviews survive server restarts and concurrent reads (researcher dashboard) never block the write path (turn engine).
+
+**Critical implementation note:** `AsyncSqliteSaver.get()` raises `InvalidStateError` when called from an async context. Always use `await checkpointer.aget(config)` to read the checkpoint. Using the synchronous form silently fails (caught by a bare `except Exception: pass`), making `is_fresh` permanently `True` and restarting the interview from zero on every turn.
+
+```python
+# WRONG — raises InvalidStateError in async context, caught silently
+previous = checkpointer.get(config)
+
+# CORRECT
+previous = await checkpointer.aget(config)
+```
+
+The singleton is managed in `src/persistence/checkpointer.py`:
+
+```python
+async def get_async_checkpointer() -> AsyncSqliteSaver:
+    """Lazily initialise the process-wide checkpointer (WAL mode)."""
+    ...
+
+async def close_async_checkpointer() -> None:
+    """Close on shutdown or in tests (enables clean restart simulation)."""
+    ...
+```
+
+### 10.4 `TurnEngine`
+
+`src/channels/whatsapp/turn_engine.py` owns the per-session graph lifecycle.
+
+```
+TurnEngine
+  ├── _session_topics[interview_id]   → topics set at kickoff, used for initial state
+  ├── _graph_apps[interview_id]       → compiled LangGraph app (lazy, per session)
+  ├── _initial_states[interview_id]   → initial InterviewState dict (built once)
+  ├── _phone_locks[phone]             → asyncio.Lock (serializes concurrent turns)
+  └── _advance_graph(interview_id, respondent_input, ...)
+        ├── lazy build: _build_graph_session() if not cached
+        ├── await checkpointer.aget(config) → is_fresh?
+        ├── if fresh:   ainvoke(initial_state)   → opening question
+        └── if resume:  ainvoke({_async_input: answer, conversation_history: [HumanMessage]})
+```
+
+**Per-phone locking:** all turns for the same phone number are serialized via an `asyncio.Lock`. If three messages arrive simultaneously (e.g., rapid multi-tap), they queue and execute one at a time in arrival order. No state corruption, no duplicate turns.
+
+**Topic persistence across restarts:** On first graph build, `_session_topics[interview_id]` provides the topics. On engine restart (new process), `_session_topics` is empty — but the checkpoint already contains `target_topics` in its state, so the resumed graph uses the correct topics automatically.
+
+### 10.5 Session lifecycle
+
+```
+create()         → status: "invited"
+                    one active row per phone enforced by SQLite partial unique index
+
+handle_start()   → status: "active"
+                    first interviewer turn runs immediately
+
+handle_inbound() → turn_count += 1
+                    last_inbound_at updated (renews 24h window)
+
+turn_budget hit  → send closing → status: "completed"
+
+keyword opt-out  → status: "opted_out"  (terminal)
+
+window closed    → status: "awaiting_respondent"
+                    sender raises WindowClosedError → caller queues nudge template
+
+expiry           → status: "expired"  (terminal, via sweeper)
+```
+
+Allowed transitions are enforced by `WASessionRepository.transition()`. Illegal moves raise `ValueError`.
+
+### 10.6 Message shaping
+
+WhatsApp requires different formatting than voice:
+
+| Voice | WhatsApp |
+|---|---|
+| Long, natural speech | ≤ 2 sentences |
+| Multiple questions per turn | Maximum 1 question mark |
+| Markdown in prompts is fine | All markdown stripped |
+| Structural markers ("Firstly…") | Removed |
+
+`WhatsAppShaper.shape(utterance)` applies these rules as a post-processor after the LLM generates the question. The same interviewer LLM and prompt are used; shaping is a presentation-layer concern only.
+
+### 10.7 Webhook security
+
+`POST /api/webhooks/twilio/whatsapp` validates every inbound request:
+
+1. **Signature** — `X-Twilio-Signature` validated against `PUBLIC_BASE_URL + path + sorted(form_params)` using `RequestValidator(auth_token)`. Returns 403 on failure.
+2. **Idempotency** — `MessageSid` claimed in `wa_inbound_dedup` table. Duplicate delivery (same SID) → 200, no processing.
+3. **Abuse guard** — phones with no active session (`invited`, `active`, or `awaiting_respondent`) are silently dropped with 200.
+4. **Fast ack** — all three checks run inline (< 1ms each). Actual processing dispatches to `asyncio.create_task()` (background). Twilio requires a 2xx within 15 seconds.
+
+### 10.8 Opt-out and Twilio TCPA reserved words
+
+STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT are intercepted by Twilio/carriers at the TCPA compliance layer before the webhook fires. The turn engine's `_OPT_OUT_KEYWORDS` also contains `"stop"` — this is redundant in production (Twilio unsubscribes the number first) but harmless, as we still want the session marked `opted_out`.
+
+**Sandbox testing:** typing STOP unsubscribes the tester from the sandbox sender. Use `baja` or `salir` to test our opt-out logic without triggering the Twilio carrier-level unsubscribe.
+
+### 10.9 Environment variables (WhatsApp)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WHATSAPP_CHANNEL_ENABLED` | `false` | Enables the channel and webhook router |
+| `WHATSAPP_MODE` | `echo` | `echo` = reflect inbound (sandbox test); `interview` = live |
+| `WHATSAPP_INVITE_TEXT` | (see config.py) | Freeform invite body; `{topics}` substituted. Empty = use template SID |
+| `TWILIO_ACCOUNT_SID` | required | Twilio account identifier |
+| `TWILIO_AUTH_TOKEN` | required | Signing secret (never logged) |
+| `TWILIO_WHATSAPP_FROM` | required | Sender e.g. `whatsapp:+14155238886` |
+| `TWILIO_INVITE_CONTENT_SID` | required | Template SID for invite (used if `WHATSAPP_INVITE_TEXT` is empty) |
+| `TWILIO_NUDGE_CONTENT_SID` | required | Template SID for idle nudge |
+| `PUBLIC_BASE_URL` | required | Public HTTPS URL for Twilio webhook (ngrok/cloudflared) |
+| `CHECKPOINT_DB_PATH` | `./data/checkpoints.sqlite` | SQLite file for checkpoints and sessions |
+| `WHATSAPP_QUIET_HOURS` | `22-08` | Block template sends (`HH-HH`) |
+| `WHATSAPP_ACCEPT_VOICE_NOTES` | `true` | Transcribe inbound voice notes via Whisper |
+| `WHATSAPP_DEBOUNCE_SECONDS` | `8` | Window to concatenate rapid multi-message answers |
+| `TWILIO_SIGNATURE_VALIDATION` | `on` | Set to `off` for local dev without signature (never in production) |
