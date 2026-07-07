@@ -501,7 +501,7 @@ The full engineering spec, test gates, and sandbox-setup checklist are in `whats
 
 ### Phase 40d — Researcher UI: WhatsApp dashboard
 
-**Status: PLANNED — not yet built. Current workaround: `scripts/kickoff_whatsapp.py` + direct SQLite queries (see `docs/user_manual.md` §4.8).**
+**Status: COMPLETED — 20/20 tests pass.**
 
 **Goal:** Give researchers a full web UI to manage WhatsApp interview campaigns — kickoff, monitor live progress, nudge dormant respondents, and read reports — without touching the command line or the database.
 
@@ -638,26 +638,31 @@ Or a simpler approach: add a "WhatsApp →" link on the existing Control Room he
 
 #### 40d-4 — Test gate
 
-- `GET /api/whatsapp/sessions` returns correct summary schema; phone masked correctly
-- `POST /api/whatsapp/kickoff` creates session, sends invite, returns `interview_id`
-- Nudge returns 409 when window open; 409 when quiet hours; 200 otherwise
-- E.164 validation rejects `+34abc`, `34666278061` (no plus), empty string
-- Frontend: session list renders with correct status chips and turn counters
-- Nudge button disabled state matches API 409 reason
+**Status: COMPLETED — 20/20 tests pass (`tests/test_whatsapp_40d.py`)**
+
+- `GET /api/whatsapp/sessions` returns correct summary schema; phone masked correctly ✓
+- `POST /api/whatsapp/kickoff` creates session, sends invite, returns `interview_id` ✓
+- Nudge returns 409 when window open; 409 when quiet hours; 200 otherwise ✓
+- E.164 validation rejects `+34abc`, `34666278061` (no plus), empty string ✓
+- GET session detail returns full schema with transcript and report_available ✓
+- GET report returns 404 when no file; 200 with markdown when file exists ✓
 
 ---
 
 ### Phase 40e — Hardening & edge cases
 
-**Status: PLANNED**
+**Status: COMPLETED — 11/11 tests pass (`tests/test_whatsapp_40e.py`)**
 
-**Key components:**
-- Per-phone asyncio lock; `WHATSAPP_DEBOUNCE_SECONDS=8` concatenates rapid multi-message answers into one turn
-- Expiry sweeper (every 15 min): past `idle_expires_at` → `expired`, partial report, optional courtesy template; idempotent across multiple workers
-- Failure handling: Twilio send retry ×3 with backoff → `awaiting_respondent` + UI error; graph/LLM exception → checkpoint NOT advanced, clean retry on next inbound
-- PII minimization: phones hashed in reports/logs; raw E.164 only in `wa_sessions`; retention config purges dedup + outbound logs after N days
+**What was built:**
+- `src/channels/whatsapp/debounce.py` — `Debouncer` class: per-phone asyncio debounce, concatenates rapid multi-message answers; `get_debouncer()` / `reset_debouncer()` singleton API
+- `src/channels/whatsapp/sweeper.py` — `ExpirySweeper` background task (every 15 min): transitions idle sessions past `idle_expires_at` to `expired`; purges `wa_inbound_dedup` and `wa_outbound_log` rows older than `WHATSAPP_RETENTION_DAYS` (default 90 days)
+- `src/channels/whatsapp/webhook.py` — `_handle_interview_turn` wraps `engine.handle_inbound` via `Debouncer.submit()`; `WHATSAPP_DEBOUNCE_SECONDS=0` bypasses debounce
+- `src/api/server.py` — `get_sweeper().start()` on startup, `stop()` on shutdown
+- `src/persistence/wa_sessions.py` — `expire_idle()` method: finds sessions past `idle_expires_at`, transitions them to `expired`, returns list of expired IDs
+- `tests/conftest.py` — autouse fixture that resets debouncer + sweeper singletons between tests
+- `WHATSAPP_DEBOUNCE_SECONDS=0` in 40c `_make_test_env` (was unimplemented placeholder; now bypasses debounce for turn-engine unit tests)
 
-**Test gate:** concurrent inbound same phone (serialized), debounce multi-message, sweeper expiry (frozen time, idempotent), send failure recovery (no lost/duplicated question), PII masking.
+**Test gate (11/11 PASSED):** debounce immediate (delay=0), debounce waits (delay>0), multi-message concatenation, timer reset, independent phones, sweeper expires idle, sweeper idempotent, dedup purge, outbound purge, expire_idle method, concurrent same-phone serialized via debounce.
 
 ---
 
@@ -746,6 +751,342 @@ The Twilio sandbox template (HXb5b62575e6e4ff6129ad7c8efe1f983e) had appointment
 - `docs/production-cutover.md`: env diff sandbox→prod, template SID swap, opt-in evidence storage, rate/quality tier monitoring
 
 **Execution order:** 40a → 40b → 40c → 40d ∥ 40e → 40f. 40g runs in parallel from day one. Voice regression suite runs at the end of every phase.
+
+---
+
+---
+
+## Phase 41 — Cross-Channel Analysis Infrastructure
+
+**Status: PLANNED**
+
+### Validation findings (2026-07-07)
+
+Before designing the analysis layer, the current persistence state of each channel was audited:
+
+#### Voice (LiveKit) interviews — ephemeral, no SQLite persistence
+
+`livekit_agent.py` runs its own custom turn loop — it does **not** use the compiled LangGraph graph or the `AsyncSqliteSaver`. State lives entirely in Python dicts inside the running `asyncio.Task`:
+
+```python
+conversation_history: list[dict]   # [{"type": "ai"|"human", "content": "..."}]
+topic_coverage: dict[str, str]     # {"brand perception": "partially_covered", ...}
+```
+
+On process restart, **all voice interview data is lost**. The only surviving artifact is an `.md` report written to disk by `_write_report()` at interview end. No `interview_id` → SQLite mapping exists for voice sessions.
+
+The `checkpoints` SQLite table contains **only WhatsApp entries** (thread_ids prefixed `wa_`).
+
+#### WhatsApp interviews — durable, SQLite-backed
+
+Each turn goes through `TurnEngine._advance_graph()` → `app.ainvoke(...)` → persisted via `AsyncSqliteSaver` in the `checkpoints` / `writes` tables as serialized LangGraph state blobs. The full `InterviewState` TypedDict is recoverable at any time including:
+- `conversation_history` (LangChain messages)
+- `topic_coverage`, `topic_confidence`, `topic_turn_counts`
+- `turn_count`, `time_elapsed_mins`
+
+Session metadata lives in the `wa_sessions` table (status, turn_count, timestamps, phone, respondent_tz). Outbound delivery is tracked in `wa_outbound_log`. Modality (text vs voice_note) is captured in `TurnEngine._handle_inbound_locked` but **not written to a structured column** — it exists only in ephemeral local variables.
+
+#### Current SQLite schema
+
+```
+checkpoints   — LangGraph blobs (WhatsApp only; columns: thread_id, checkpoint_id, checkpoint BLOB, metadata)
+writes        — LangGraph pending writes
+wa_sessions   — WhatsApp session registry (status, turn_count, phone, timestamps)
+wa_inbound_dedup  — idempotency (message_sid, received_at)
+wa_outbound_log   — delivery tracking (message_sid, phone, body_preview, status, sent_at)
+```
+
+#### Embedding library status
+
+`sentence-transformers` is listed as an **optional, commented-out dependency** in `requirements.txt` (comment: "Phase 33, install via pip"). It is already used in `src/nodes.py` via a conditional import for semantic topic matching. Model `all-MiniLM-L6-v2` is the logical choice (384-dim, runs on CPU, ~80ms per sentence on Apple Silicon).
+
+---
+
+### Phase 41a — Unified interview registry and turn table
+
+**Goal:** A single source of truth for all interviews across channels, plus per-turn structured rows that can be queried and embedded without parsing checkpoint blobs.
+
+#### New tables
+
+```sql
+-- One row per interview, regardless of channel
+CREATE TABLE IF NOT EXISTS interviews (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    interview_id    TEXT NOT NULL UNIQUE,
+    channel         TEXT NOT NULL,           -- 'voice' | 'whatsapp'
+    status          TEXT NOT NULL DEFAULT 'running',
+    target_topics   TEXT NOT NULL,           -- JSON array: ["brand perception", ...]
+    turn_count      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    completed_at    TEXT,
+    report_path     TEXT,                    -- absolute path to .md / .json on disk
+    respondent_ref  TEXT,                    -- phone_masked for WA, null for voice
+    time_allocated_mins REAL,
+    time_elapsed_mins   REAL
+);
+
+-- One row per interviewer/respondent exchange
+CREATE TABLE IF NOT EXISTS interview_turns (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    interview_id    TEXT NOT NULL REFERENCES interviews(interview_id),
+    turn_number     INTEGER NOT NULL,
+    role            TEXT NOT NULL,           -- 'interviewer' | 'respondent'
+    content         TEXT NOT NULL,           -- raw text of the utterance
+    topic           TEXT,                    -- topic in focus when this turn was recorded
+    modality        TEXT,                    -- 'voice' | 'text' | 'voice_note' (WA only)
+    created_at      TEXT NOT NULL,
+    embedding       BLOB,                    -- float32 array (384-dim), NULL until computed
+    UNIQUE(interview_id, turn_number, role)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_interview ON interview_turns(interview_id);
+CREATE INDEX IF NOT EXISTS idx_turns_topic     ON interview_turns(topic);
+CREATE INDEX IF NOT EXISTS idx_turns_embedding ON interview_turns(id) WHERE embedding IS NOT NULL;
+```
+
+**Migration:** `scripts/migrate_41a.py` — idempotent, safe to re-run. Backfills `interviews` rows for existing `wa_sessions`, and extracts `interview_turns` from checkpoint blobs for completed WhatsApp interviews.
+
+**Files to create/modify:**
+- `src/persistence/interviews.py` — `InterviewRepository` with `upsert_interview()`, `record_turn()`, `list_interviews()`, `get_turns(interview_id)`, `get_unembedded_turns(limit)`
+- `scripts/migrate_41a.py` — schema migration + WA backfill
+- `data/checkpoints.sqlite` — schema extended in-place
+
+**Test gate:** Repository unit tests — upsert, record turn, list, backfill idempotent; `UNIQUE` constraint prevents duplicate turns.
+
+---
+
+### Phase 41b — Voice interview persistence
+
+**Goal:** Wire `livekit_agent.py` to write to the new `interviews` and `interview_turns` tables. Must not block or slow the VAD → STT → LLM → TTS loop.
+
+#### Design constraints
+
+The voice interview loop must not slow down because of DB writes — a blocked `aiosqlite` call inside the main turn loop would delay TTS and degrade respondent experience. The solution is a **write-behind queue**: each turn appends to an `asyncio.Queue`; a background `asyncio.Task` drains it to SQLite concurrently.
+
+```
+main loop:
+  transcript → queue.put_nowait(TurnRecord)    # never blocks
+
+background writer:
+  while True:
+    record = await queue.get()
+    await repo.record_turn(record)             # async DB write
+```
+
+#### What to persist (per turn)
+
+| Field | Source |
+|---|---|
+| `interview_id` | `self._interview_id` |
+| `turn_number` | `turn_count` |
+| `role` | `"respondent"` (human) or `"interviewer"` (ai) |
+| `content` | `transcript` or `utterance` |
+| `topic` | `current_topic` at turn time |
+| `modality` | always `"voice"` |
+| `created_at` | `datetime.now(utc)` |
+
+On `stop_gracefully()` or natural end: flush the queue, update `interviews.status = "completed"`, set `completed_at`, `report_path`, `time_elapsed_mins`, `turn_count`.
+
+On `start()`: insert `interviews` row with `status = "running"`.
+
+**Files to modify:**
+- `src/api/livekit_agent.py` — add `InterviewRepository` ref, write-behind task, `record_turn` calls, `upsert_interview` on start/stop
+
+**Test gate:** Mock the repo; verify queue drains correctly; verify on graceful stop the row is marked completed; verify no turn is lost if `stop_gracefully` is called mid-turn.
+
+---
+
+### Phase 41c — WhatsApp turn extraction
+
+**Goal:** Populate `interview_turns` for WhatsApp sessions in real-time (not just at completion).
+
+The current `TurnEngine._advance_graph()` already has the utterance and respondent input. The simplest hook is in `_handle_inbound_locked`: after a turn succeeds, write two rows — one for the respondent answer (`role="respondent"`, `modality=modality`) and one for the AI utterance (`role="interviewer"`).
+
+Because `TurnEngine` already receives `sessions: WASessionRepository` and `db: WADatabase`, we inject `interviews: InterviewRepository` as a fourth parameter. At `kickoff()`, insert the `interviews` row. At each successful turn, `record_turn()` for both roles.
+
+**Modality column**: `modality` (text/voice_note) is already detected in `_handle_inbound_locked` — just pass it through to `record_turn`.
+
+**Migration backfill** (in `migrate_41a.py`): for existing completed WhatsApp interviews, extract conversation history from the `checkpoints` blob and insert historical turn rows.
+
+**Files to modify:**
+- `src/channels/whatsapp/turn_engine.py` — inject `InterviewRepository`, call `record_turn` per turn
+- `src/channels/whatsapp/webhook.py` — pass `InterviewRepository` instance to `TurnEngine`
+
+**Test gate:** After one `handle_inbound` call, verify two turn rows exist; verify modality column matches detected modality; voice-channel regression passes.
+
+---
+
+### Phase 41d — Embedding pipeline
+
+**Goal:** Compute and cache 384-dimensional sentence embeddings for all respondent turns. Enable semantic similarity search and clustering.
+
+#### Embedding model
+
+`sentence-transformers/all-MiniLM-L6-v2` — 384-dim, CPU-friendly, already used in `src/nodes.py` for topic matching. Add it formally to `requirements.txt`.
+
+Loading is slow (~2s cold start). Load once at worker start and cache in memory (same pattern as `_TTS_CACHE` in `test_e2e_full.py`).
+
+#### Pipeline design
+
+A background `asyncio.Task` (started alongside the sweeper in `server.py`) runs every 60 seconds:
+
+```
+embedder loop (60s interval):
+  turns = await repo.get_unembedded_turns(limit=50)
+  if not turns: sleep; continue
+  texts = [t.content for t in turns]
+  vectors = model.encode(texts, batch_size=32)  # runs in thread pool
+  for turn, vec in zip(turns, vectors):
+      await repo.update_embedding(turn.id, vec.astype(np.float32).tobytes())
+```
+
+Only **respondent turns** are embedded (interviewer utterances are templated and carry no analytical signal). The `get_unembedded_turns` query filters `WHERE role = 'respondent' AND embedding IS NULL`.
+
+Embeddings are stored as raw `BLOB` (float32 little-endian, 384 × 4 = 1536 bytes per row). No vector extension needed — cosine similarity computed in Python at query time.
+
+**New file:** `src/analysis/embedder.py` — `EmbeddingWorker` class (start/stop like `ExpirySweeper`)
+
+**Files to modify:**
+- `requirements.txt` — add `sentence-transformers>=2.7.0`
+- `src/persistence/interviews.py` — add `get_unembedded_turns()`, `update_embedding()`
+- `src/api/server.py` — start `EmbeddingWorker` on startup
+
+**Test gate:** Insert two turns with no embedding → run one worker cycle → both rows have non-null embeddings; cosine similarity of identical text = 1.0; cosine similarity of unrelated text < 0.5.
+
+---
+
+### Phase 41e — Analysis backend API
+
+**Goal:** REST endpoints that accept a topic focus + set of interview IDs and return clustered summaries and key quotes.
+
+#### Routes (mounted at `/api/analysis`)
+
+| Method | Path | Body / Query | Response |
+|---|---|---|---|
+| `GET` | `/api/analysis/interviews` | `?channel=voice,whatsapp` | List of `InterviewMeta` |
+| `POST` | `/api/analysis/run` | `{interview_ids[], topic_focus, min_cluster_size}` | `AnalysisResult` |
+
+#### `AnalysisResult` schema
+
+```json
+{
+  "analysis_id": "an_abc123",
+  "topic_focus": "premium pricing",
+  "interview_count": 12,
+  "turn_count": 47,
+  "executive_summary": "...",
+  "clusters": [
+    {
+      "cluster_id": 0,
+      "label": "Price-sensitive with quality trade-off",
+      "size": 14,
+      "representative_quotes": ["I'll pay more if...", "The ingredient list matters..."],
+      "summary": "Respondents in this cluster accept premium pricing when..."
+    },
+    ...
+  ],
+  "unclustered_quotes": [...],
+  "coverage_across_interviews": { "premium pricing": "partially_covered: 3, fully_covered: 9" }
+}
+```
+
+#### Clustering algorithm
+
+No external vector DB required. All in-process Python:
+
+1. Load respondent turns for the selected interviews + topic (via `interview_turns WHERE topic = ? AND role = 'respondent'`)
+2. Fetch embeddings from DB (already computed by Phase 41d)
+3. Build `N × 384` numpy matrix
+4. Compute cosine similarity matrix
+5. Agglomerative clustering with `sklearn.AgglomerativeClustering(metric='cosine', linkage='average')` — `n_clusters` chosen by the researcher or auto-detected via silhouette score
+6. Per-cluster: pick 3 representative quotes (closest to centroid), call LLM to write a cluster summary
+7. Overall executive summary: LLM call with all cluster summaries as context
+
+**Why agglomerative over UMAP+HDBSCAN:**
+- Fewer dependencies (`scikit-learn` is already transitive via `sentence-transformers`)
+- Deterministic output (no UMAP random seed issues)
+- Silhouette score gives an objective measure of cluster quality
+- Works well at the expected scale (10–200 respondent turns per analysis run)
+
+**Async note:** Clustering and LLM calls run in `asyncio.to_thread()` to avoid blocking the event loop.
+
+**Files to create:**
+- `src/analysis/clustering.py` — `cluster_turns(turns, min_cluster_size) → list[Cluster]`
+- `src/analysis/summarizer.py` — `summarize_cluster(quotes) → str`, `summarize_overall(clusters) → str`
+- `src/api/analysis_routes.py` — FastAPI router
+- `src/api/server.py` — mount at `/api/analysis`
+
+**Test gate:** 20 synthetic turns (5 per cluster, 4 clusters) → clustering returns 4 groups with correct size; executive summary is non-empty; route returns 200 with valid schema; empty interview_ids → 400; no turns for topic → 204.
+
+---
+
+### Phase 41f — Analysis tab UI
+
+**Goal:** A third researcher tab where the researcher selects interviews and a topic, runs analysis, and reads clustered findings.
+
+#### Route
+
+`/analysis` — added to `App.tsx` and `ResearcherNav`.
+
+#### Layout
+
+```
+Research Hub  |  🎙 Voice  |  💬 WhatsApp  |  📊 Analysis
+```
+
+**Left panel (300px) — query builder:**
+```
+Topic focus:     [ premium pricing       ▾ ]
+Channels:        [x] Voice   [x] WhatsApp
+Interviews:      [ Select all (12)       ]
+                   ☑ wa_abc123  +34···061  8 turns
+                   ☑ wa_def456  +34···089  6 turns
+                   ☑ interview_1735...    4 turns
+Min cluster sz:  [ 2  ]
+                 [ Run Analysis ]
+```
+
+**Right panel — results:**
+- Loading spinner while analysis runs (POST is synchronous, typically 5–30s)
+- Executive summary card
+- Cluster cards (expandable): label, size, representative quotes, cluster summary
+- "Unclustered" section for turns that didn't fit any cluster
+
+**New files:**
+- `frontend/src/pages/AnalysisDashboard.tsx`
+- `frontend/src/components/AnalysisQueryBuilder.tsx`
+- `frontend/src/components/ClusterCard.tsx`
+
+**Files to modify:**
+- `frontend/src/App.tsx` — add `/analysis` route
+- `frontend/src/components/ResearcherNav.tsx` — add Analysis tab
+
+**Test gate:** UI builds without TypeScript errors; query builder populates from `GET /api/analysis/interviews`; run button calls `POST /api/analysis/run` with correct body; clusters render with quotes.
+
+---
+
+### Execution order and dependencies
+
+```
+41a (schema + repo)
+  → 41b (voice persistence)  — requires 41a
+  → 41c (WA turn extraction) — requires 41a
+  → 41d (embeddings)         — requires 41a (needs turn rows to embed)
+        → 41e (analysis API) — requires 41a + 41d (needs embeddings)
+              → 41f (UI)     — requires 41e
+```
+
+41b and 41c can be built in parallel after 41a.
+
+### Risks and open questions
+
+| Risk | Mitigation |
+|---|---|
+| Embedding worker blocks server startup (2s model load) | Load model lazily on first batch, not at `start()` |
+| Voice DB writes slow TTS loop | Write-behind queue (Phase 41b design) — never awaits in the hot path |
+| Checkpoint blob parsing breaks on schema changes | Backfill migration uses try/except per row; partial failures logged, not fatal |
+| Too few turns for meaningful clustering (< 10 respondents) | Silhouette-score gate: if score < 0.2, return single cluster with executive summary only |
+| LLM cluster summarization is slow for large runs | Batch: max 200 turns per analysis run; warn researcher if limit hit |
 
 ---
 

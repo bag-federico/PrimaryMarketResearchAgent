@@ -234,11 +234,18 @@ async def _handle_interview_turn(
                 await engine.handle_start(phone, interview_id)
                 return
 
-            await engine.handle_inbound(
-                phone=phone,
-                body=body,
-                interview_id=interview_id,
-                num_media=num_media,
-                voice_note_url=media_url,
-                media_content_type=media_content_type,
-            )
+            # Debounce multi-message answers before advancing the graph
+            from src.channels.whatsapp.debounce import get_debouncer
+
+            async def _do_advance(body: str, **_kw: object) -> None:
+                await engine.handle_inbound(
+                    phone=phone,
+                    body=body,
+                    interview_id=interview_id,
+                    num_media=num_media,
+                    voice_note_url=media_url,
+                    media_content_type=media_content_type,
+                )
+
+            debouncer = get_debouncer(float(cfg.debounce_seconds))
+            await debouncer.submit(phone=phone, body=body, handler=_do_advance)

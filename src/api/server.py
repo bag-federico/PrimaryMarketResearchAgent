@@ -66,17 +66,28 @@ def create_api_app() -> FastAPI:
     from src.api.interview_ws import router as interview_ws_router
     from src.api.livekit_endpoint import router as livekit_router
     from src.channels.whatsapp.webhook import router as whatsapp_router
+    from src.api.whatsapp_routes import router as whatsapp_dashboard_router
 
     app.include_router(routes_router, prefix="/api")
     app.include_router(websocket_router)
     app.include_router(interview_ws_router)
     app.include_router(livekit_router, prefix="/api")
     app.include_router(whatsapp_router)
+    app.include_router(whatsapp_dashboard_router)
 
     @app.on_event("startup")
-    async def _validate_whatsapp_config():
+    async def _startup():
         from src.channels.whatsapp.config import validate_if_enabled
         validate_if_enabled()
+        # Start expiry sweeper (15-min background task)
+        from src.channels.whatsapp.sweeper import get_sweeper
+        get_sweeper().start()
+
+    @app.on_event("shutdown")
+    async def _shutdown():
+        from src.channels.whatsapp.sweeper import get_sweeper, reset_sweeper
+        get_sweeper().stop()
+        reset_sweeper()
 
     # Root — serve frontend or API docs
     @app.get("/")

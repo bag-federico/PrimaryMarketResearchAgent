@@ -79,7 +79,7 @@ def _make_test_env(overrides: dict | None = None) -> dict:
         "TWILIO_SIGNATURE_VALIDATION": "on",
         "WHATSAPP_QUIET_HOURS": "22-08",
         "WHATSAPP_ACCEPT_VOICE_NOTES": "true",
-        "WHATSAPP_DEBOUNCE_SECONDS": "8",
+        "WHATSAPP_DEBOUNCE_SECONDS": "0",  # 40c tests don't test debounce; bypass it
     }
     if overrides:
         env.update(overrides)

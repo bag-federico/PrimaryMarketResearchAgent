@@ -234,3 +234,45 @@ class WASessionRepository:
         await self._conn.commit()
         session = await self.get_by_interview_id(interview_id)
         return session.turn_count if session else 0
+
+    async def list_sessions(
+        self,
+        status_filter: list[str] | None = None,
+        limit: int = 200,
+    ) -> list[WaSession]:
+        """List sessions most-recent-first. Optionally filter by status list."""
+        if status_filter:
+            placeholders = ",".join("?" * len(status_filter))
+            sql = (
+                f"SELECT {_SELECT_COLS} FROM wa_sessions "
+                f"WHERE status IN ({placeholders}) "
+                f"ORDER BY created_at DESC LIMIT ?"
+            )
+            async with self._conn.execute(sql, (*status_filter, limit)) as cur:
+                rows = await cur.fetchall()
+        else:
+            sql = (
+                f"SELECT {_SELECT_COLS} FROM wa_sessions "
+                f"ORDER BY created_at DESC LIMIT ?"
+            )
+            async with self._conn.execute(sql, (limit,)) as cur:
+                rows = await cur.fetchall()
+        return [self._row(row) for row in rows]
+
+    async def expire_idle(self) -> list[str]:
+        """Transition sessions past idle_expires_at to 'expired'. Returns list of interview_ids."""
+        now = _now()
+        sql = (
+            "SELECT interview_id FROM wa_sessions "
+            "WHERE status IN ('invited','active','awaiting_respondent') "
+            "AND idle_expires_at IS NOT NULL AND idle_expires_at < ?"
+        )
+        async with self._conn.execute(sql, (now,)) as cur:
+            rows = await cur.fetchall()
+        expired_ids = [row["interview_id"] for row in rows]
+        for iid in expired_ids:
+            try:
+                await self.transition(iid, "expired")
+            except ValueError:
+                pass  # already terminal
+        return expired_ids

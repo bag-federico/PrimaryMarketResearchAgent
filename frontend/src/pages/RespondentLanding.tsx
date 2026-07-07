@@ -239,14 +239,22 @@ function RespondentLanding() {
           </>
         )}
 
-        <div style={{ marginTop: 24, paddingTop: 16, borderTop: '1px solid #f3f4f6', textAlign: 'center' }}>
+        <div style={{ marginTop: 24, paddingTop: 16, borderTop: '1px solid #f3f4f6', textAlign: 'center', display: 'flex', justifyContent: 'center', gap: 20 }}>
           <a
             href="/researcher/new"
             style={{ fontSize: 12, color: '#9ca3af', textDecoration: 'none' }}
             onMouseOver={(e) => ((e.target as HTMLAnchorElement).style.color = '#6b7280')}
             onMouseOut={(e) => ((e.target as HTMLAnchorElement).style.color = '#9ca3af')}
           >
-            Researcher? Open Control Room →
+            Voice Control Room →
+          </a>
+          <a
+            href="/whatsapp"
+            style={{ fontSize: 12, color: '#9ca3af', textDecoration: 'none' }}
+            onMouseOver={(e) => ((e.target as HTMLAnchorElement).style.color = '#6b7280')}
+            onMouseOut={(e) => ((e.target as HTMLAnchorElement).style.color = '#9ca3af')}
+          >
+            WhatsApp Dashboard →
           </a>
         </div>
 
