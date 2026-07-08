@@ -67,6 +67,7 @@ def create_api_app() -> FastAPI:
     from src.api.livekit_endpoint import router as livekit_router
     from src.channels.whatsapp.webhook import router as whatsapp_router
     from src.api.whatsapp_routes import router as whatsapp_dashboard_router
+    from src.api.analysis_routes import router as analysis_router
 
     app.include_router(routes_router, prefix="/api")
     app.include_router(websocket_router)
@@ -74,20 +75,33 @@ def create_api_app() -> FastAPI:
     app.include_router(livekit_router, prefix="/api")
     app.include_router(whatsapp_router)
     app.include_router(whatsapp_dashboard_router)
+    app.include_router(analysis_router)
 
     @app.on_event("startup")
     async def _startup():
         from src.channels.whatsapp.config import validate_if_enabled
         validate_if_enabled()
-        # Start expiry sweeper (15-min background task)
         from src.channels.whatsapp.sweeper import get_sweeper
         get_sweeper().start()
+        from src.analysis.embedder import get_embedding_worker
+        get_embedding_worker().start()
+        # Auto-backfill existing sessions + reports into the interviews table
+        try:
+            from scripts.migrate_41a import run as migrate_run
+            import os
+            db_path = os.environ.get("CHECKPOINT_DB_PATH", "./data/checkpoints.sqlite")
+            await migrate_run(db_path)
+        except Exception as e:
+            logger.warning("Startup migration failed (non-fatal): %s", e)
 
     @app.on_event("shutdown")
     async def _shutdown():
         from src.channels.whatsapp.sweeper import get_sweeper, reset_sweeper
         get_sweeper().stop()
         reset_sweeper()
+        from src.analysis.embedder import get_embedding_worker, reset_embedding_worker
+        get_embedding_worker().stop()
+        reset_embedding_worker()
 
     # Root — serve frontend or API docs
     @app.get("/")

@@ -4,6 +4,7 @@ function ResearcherNav() {
   const { pathname } = useLocation()
   const onVoice = pathname.startsWith('/researcher')
   const onWhatsApp = pathname.startsWith('/whatsapp')
+  const onAnalysis = pathname.startsWith('/analysis')
 
   const tab = (label: string, to: string, active: boolean) => (
     <Link
@@ -53,6 +54,7 @@ function ResearcherNav() {
       </span>
       {tab('🎙 Voice', '/researcher/new', onVoice)}
       {tab('💬 WhatsApp', '/whatsapp', onWhatsApp)}
+      {tab('📊 Analysis', '/analysis', onAnalysis)}
     </div>
   )
 }

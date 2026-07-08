@@ -519,6 +519,10 @@ class LiveKitInterviewAgent:
         self._report_path: str | None = None
         # Subscriber reference so stop_gracefully() can wake the blocked listen loop
         self._subscriber: "InterviewAudioSubscriber | None" = None
+        # Write-behind queue: turn dicts are put here and drained by _db_writer_task
+        # so DB writes never block the TTS hot path.
+        self._db_queue: asyncio.Queue = asyncio.Queue()
+        self._db_writer_task: asyncio.Task | None = None
 
     async def start(self) -> None:
         """Start the agent — join the LiveKit room and begin the interview loop."""
@@ -526,10 +530,14 @@ class LiveKitInterviewAgent:
             return
 
         self._running = True
+        # Start write-behind DB writer before the interview loop
+        self._db_writer_task = asyncio.create_task(self._db_writer(), name=f"db-writer-{self._interview_id}")
         self._task = asyncio.create_task(self._run_interview())
         # Surface silent exceptions — asyncio tasks swallow errors unless awaited
         self._task.add_done_callback(self._on_task_done)
         logger.info("LiveKit interview agent starting: room=%s, interview=%s", self._room_name, self._interview_id)
+        # Register interview in the unified registry (best-effort; never raises)
+        await self._db_register_interview()
 
     def _on_task_done(self, task: asyncio.Task) -> None:
         if task.cancelled():
@@ -582,18 +590,103 @@ class LiveKitInterviewAgent:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
 
+        turn_count = len([m for m in self._conversation_history if m.get("type") == "human"])
+        elapsed = 0.0  # unknown at stop time — best effort
+        await self._db_complete_interview(self._report_path, elapsed, turn_count)
+
         logger.info("Interview stopped by researcher: id=%s report=%s",
                     self._interview_id, self._report_path)
         return self._report_path
 
+    # ------------------------------------------------------------------
+    # Persistence helpers (Phase 41b)
+    # ------------------------------------------------------------------
+
+    async def _db_register_interview(self) -> None:
+        """Insert/update the interviews row for this session (best-effort)."""
+        try:
+            from src.persistence.interviews import InterviewRepository
+            async with await InterviewRepository.open() as repo:
+                await repo.upsert_interview(
+                    interview_id=self._interview_id,
+                    channel="voice",
+                    target_topics=self._topics,
+                    status="running",
+                    time_allocated_mins=self._time_mins,
+                )
+        except Exception as e:
+            logger.debug("DB register interview failed (non-fatal): %s", e)
+
+    def _db_enqueue_turn(
+        self,
+        turn_number: int,
+        role: str,
+        content: str,
+        topic: str | None,
+    ) -> None:
+        """Put a turn record on the write-behind queue. Never blocks."""
+        try:
+            from datetime import datetime, timezone
+            self._db_queue.put_nowait({
+                "interview_id": self._interview_id,
+                "turn_number": turn_number,
+                "role": role,
+                "content": content,
+                "topic": topic,
+                "modality": "voice",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            pass  # queue full is non-fatal
+
+    async def _db_writer(self) -> None:
+        """Background task: drain the write-behind queue to SQLite."""
+        try:
+            from src.persistence.interviews import InterviewRepository
+            async with await InterviewRepository.open() as repo:
+                while True:
+                    item = await self._db_queue.get()
+                    if item is None:  # sentinel — stop writer
+                        break
+                    try:
+                        await repo.record_turn(**item)
+                    except Exception as e:
+                        logger.debug("DB write turn failed (non-fatal): %s", e)
+                    self._db_queue.task_done()
+        except Exception as e:
+            logger.debug("DB writer task error (non-fatal): %s", e)
+
+    async def _db_complete_interview(self, report_path: str | None, elapsed_mins: float, turn_count: int) -> None:
+        """Mark the interview as completed in the registry."""
+        try:
+            from src.persistence.interviews import InterviewRepository
+            # Flush queue first
+            self._db_queue.put_nowait(None)  # sentinel
+            if self._db_writer_task:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(self._db_writer_task, timeout=5.0)
+            async with await InterviewRepository.open() as repo:
+                await repo.complete_interview(
+                    interview_id=self._interview_id,
+                    report_path=report_path,
+                    time_elapsed_mins=elapsed_mins,
+                    turn_count=turn_count,
+                    status="completed",
+                )
+        except Exception as e:
+            logger.debug("DB complete interview failed (non-fatal): %s", e)
+
     def _write_report(self) -> str | None:
-        """Write a Markdown report from the interview conversation history."""
+        """Write a Markdown report to data/reports/."""
         import datetime
+        import os
         if not self._conversation_history:
             return None
         try:
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            report_path = f"interview_report_{ts}.md"
+            reports_dir = os.environ.get("REPORTS_DIR", "data/reports")
+            os.makedirs(reports_dir, exist_ok=True)
+            report_path = os.path.join(reports_dir, f"interview_report_{ts}.md")
             lines = [
                 f"# Interview Report — {ts}",
                 f"\n**Interview ID:** {self._interview_id}",
@@ -775,6 +868,7 @@ class LiveKitInterviewAgent:
 
             # Add to conversation history
             conversation_history.append({"type": "human", "content": transcript})
+            self._db_enqueue_turn(turn_count * 2 - 1, "respondent", transcript, current_topic)
 
             # --- Determine topic ---
             current_topic = self._select_topic(topic_coverage, current_topic)
@@ -808,6 +902,7 @@ class LiveKitInterviewAgent:
 
             await broadcaster.broadcast_agent_status(self._interview_id, "listening")
             conversation_history.append({"type": "ai", "content": utterance})
+            self._db_enqueue_turn(turn_count * 2, "interviewer", utterance, current_topic)
 
             # --- Evaluate response & update coverage ---
             coverage_update, completeness_score = await self._evaluate_response(
@@ -852,6 +947,9 @@ class LiveKitInterviewAgent:
         self._conversation_history = conversation_history
         self._topic_coverage = topic_coverage
         self._report_path = self._write_report()
+
+        elapsed = (asyncio.get_running_loop().time() - start_time) / 60.0
+        await self._db_complete_interview(self._report_path, elapsed, turn_count)
 
         # Leave room
         await room.disconnect()

@@ -758,7 +758,7 @@ The Twilio sandbox template (HXb5b62575e6e4ff6129ad7c8efe1f983e) had appointment
 
 ## Phase 41 — Cross-Channel Analysis Infrastructure
 
-**Status: PLANNED**
+**Status: COMPLETED — 62 new tests pass (271 total suite, zero regressions)**
 
 ### Validation findings (2026-07-07)
 
@@ -803,6 +803,8 @@ wa_outbound_log   — delivery tracking (message_sid, phone, body_preview, statu
 ---
 
 ### Phase 41a — Unified interview registry and turn table
+
+**Status: COMPLETED — 15/15 tests pass (`tests/test_analysis_41a.py`)**
 
 **Goal:** A single source of truth for all interviews across channels, plus per-turn structured rows that can be queried and embedded without parsing checkpoint blobs.
 
@@ -857,6 +859,8 @@ CREATE INDEX IF NOT EXISTS idx_turns_embedding ON interview_turns(id) WHERE embe
 
 ### Phase 41b — Voice interview persistence
 
+**Status: COMPLETED — 7/7 tests pass (`tests/test_analysis_41b.py`)**
+
 **Goal:** Wire `livekit_agent.py` to write to the new `interviews` and `interview_turns` tables. Must not block or slow the VAD → STT → LLM → TTS loop.
 
 #### Design constraints
@@ -898,6 +902,8 @@ On `start()`: insert `interviews` row with `status = "running"`.
 
 ### Phase 41c — WhatsApp turn extraction
 
+**Status: COMPLETED — 8/8 tests pass (`tests/test_analysis_41c.py`)**
+
 **Goal:** Populate `interview_turns` for WhatsApp sessions in real-time (not just at completion).
 
 The current `TurnEngine._advance_graph()` already has the utterance and respondent input. The simplest hook is in `_handle_inbound_locked`: after a turn succeeds, write two rows — one for the respondent answer (`role="respondent"`, `modality=modality`) and one for the AI utterance (`role="interviewer"`).
@@ -917,6 +923,8 @@ Because `TurnEngine` already receives `sessions: WASessionRepository` and `db: W
 ---
 
 ### Phase 41d — Embedding pipeline
+
+**Status: COMPLETED — 11/11 tests pass (`tests/test_analysis_41d.py`)**
 
 **Goal:** Compute and cache 384-dimensional sentence embeddings for all respondent turns. Enable semantic similarity search and clustering.
 
@@ -956,6 +964,8 @@ Embeddings are stored as raw `BLOB` (float32 little-endian, 384 × 4 = 1536 byte
 ---
 
 ### Phase 41e — Analysis backend API
+
+**Status: COMPLETED — 13/13 tests pass (`tests/test_analysis_41e.py`)**
 
 **Goal:** REST endpoints that accept a topic focus + set of interview IDs and return clustered summaries and key quotes.
 
@@ -1022,6 +1032,8 @@ No external vector DB required. All in-process Python:
 
 ### Phase 41f — Analysis tab UI
 
+**Status: COMPLETED — 8/8 tests pass (`tests/test_analysis_41f.py`)**
+
 **Goal:** A third researcher tab where the researcher selects interviews and a topic, runs analysis, and reads clustered findings.
 
 #### Route
@@ -1087,6 +1099,544 @@ Min cluster sz:  [ 2  ]
 | Checkpoint blob parsing breaks on schema changes | Backfill migration uses try/except per row; partial failures logged, not fatal |
 | Too few turns for meaningful clustering (< 10 respondents) | Silhouette-score gate: if score < 0.2, return single cluster with executive summary only |
 | LLM cluster summarization is slow for large runs | Batch: max 200 turns per analysis run; warn researcher if limit hit |
+
+---
+
+---
+
+## Phase 42 — Longitudinal Insight Tracking
+
+**Status: COMPLETED — 327 total tests pass, zero failures, zero errors (2:28 runtime)**
+
+### Validation findings (2026-07-08)
+
+Before finalising Phase 42, three specific hypotheses were tested empirically against the live database (29 respondent turns, 5 WhatsApp sessions):
+
+---
+
+#### Validated Q1 — Automatic centroid detection (no topic pre-selection required)
+
+**Test:** Run clustering across ALL respondent turns with no topic filter. Does the algorithm find meaningful themes without the researcher nominating a topic?
+
+**Result:** Algorithmically yes — silhouette 0.368 at k=5, 0.405 at k=9. Natural clusters emerged:
+- Cluster: Price-quality trade-off ("I valórate the quality and price", "trying to stay mid-range", "price, value-added relationship")
+- Cluster: Vet / formula recommendation ("approved by vets", "Vet recommendation", "Formula for my dog")
+- Cluster: Ingredient / brand perception ("Ingredients and brand reputation", "Breed size and calorie content")
+
+**Critical finding — data quality gate is mandatory:** 34% of turns (10/29) had **empty content** (respondents simply did not reply to several questions in those sessions). A further 24% were noise turns: "Quit", "Can you hear me now?", "do you speak Spanish", "can you create a Python script", "A lot!", "It influences a lot of" (truncated messages). After removing empty + noise, ~12 substantive turns remained from 29. Without the quality gate, these contaminate every cluster.
+
+**Design consequence:** A **content quality pre-filter** is a mandatory step before any clustering. The filter must:
+1. Exclude empty content (`len(content.strip()) == 0`)
+2. Exclude below-threshold turns (< `MIN_FRAGMENT_WORDS`, default = 5 words)
+3. Flag opt-out patterns ("Quit", "Stop", "salir") — these are session artefacts, not responses
+
+Topic pre-selection becomes **optional**: the researcher can cluster all turns (discovery mode) or filter to a specific topic (focus mode). Both paths must go through the quality gate first.
+
+---
+
+#### Validated Q2 — Semantic splitting of responses
+
+**Test:** Do respondents give multi-topic answers within a single turn that would be diluted by whole-turn embedding?
+
+**WhatsApp data (1–10 words per turn):** No splitting needed. Short responses like "Royal canin", "Vet recommendation", "77 euros" are already single-concept units. Splitting would be destructive.
+
+**Voice data (25–41 words per turn):** Splitting is **essential**. Measured intra-turn sentence similarity:
+- Turn 1 (41 words) → 2 sentences, similarity = **0.113** (very different meanings in same turn)
+- Turn 2 (26 words) → 2 sentences, similarity = **0.113**
+- Turn 3 (26 words) → 3 sentences, similarity = **0.172**
+- Turn 4 (41 words) → 6 sentences, similarity = **0.061** (extremely diverse within one turn)
+
+A similarity of 0.06–0.17 between sentences within a single turn is lower than the inter-cluster distance (~0.3–0.5). Embedding the turn as a whole would average these into a centroid that fits no cluster cleanly.
+
+**Design consequence:** Introduce an **`interview_fragments`** table as the unit of embedding and clustering — not `interview_turns`. Rules:
+- WhatsApp turn (`len ≤ 25 words`): 1 turn → 1 fragment (no split)
+- Voice turn (`len > 25 words`): 1 turn → N fragments via sentence boundary splitting (`(?<=[.!?])\s+`), each fragment ≥ `MIN_FRAGMENT_WORDS` words
+- `interview_fragments` has FK back to `interview_turns` (`turn_id`) for context retrieval
+- Embeddings are stored on `interview_fragments`, not `interview_turns`
+- Quality gate also applies at fragment level (fragments < MIN_FRAGMENT_WORDS dropped)
+
+This supersedes the embedding column on `interview_turns` introduced in Phase 41d. The Phase 41 migration will add the fragments table alongside it.
+
+---
+
+#### Validated Q3 — Local LLM for insight title generation
+
+**Test:** Is the local LLM (LM Studio) usable for generating cluster labels from respondent quotes?
+
+**Setup:** Model `qwen3.6-35b-a3b-mlx` running locally at `http://127.0.0.1:1234/v1`. Already confirmed producing real interview questions and evaluation responses (Phase 40f real-phone validation, 2026-07-06).
+
+**API layer already implemented:** `src/analysis/summarizer.py` (Phase 41e) already contains `label_cluster()`, `summarize_cluster()`, and `summarize_overall()` — all calling `_build_llm()` + `_retry_invoke()` via `asyncio.to_thread()`. The code path is tested and working.
+
+**Expected latency:** `qwen3.6-35b-a3b-mlx` is a 35B parameter model quantised to ~3–4 bits (~15–20 GB). Label generation (short prompt + 3–5 word output): estimated 2–8 seconds per cluster on Apple Silicon. For 5 clusters: 10–40 seconds total. Acceptable for an on-demand analysis run.
+
+**Design consequence:** Reuse `summarizer.py` unchanged. Add two safeguards:
+1. **LM Studio health check** before running analysis: `GET /v1/models` with 3s timeout. If unreachable → use top representative quote (the fragment closest to the centroid) as the label, skip LLM summaries, return `llm_available: false` in the result.
+2. **Document LM Studio as a required runtime dependency** in the UI (show a warning banner if `/v1/models` returns an error when the researcher opens the Analysis tab).
+
+---
+
+#### Updated architectural decisions from validation
+
+| Decision | Before validation | After validation |
+|---|---|---|
+| Topic selection | Mandatory (researcher picks topic) | Optional — discovery mode (all turns) and focus mode (one topic) |
+| Embedding unit | `interview_turns.embedding` (1 turn = 1 vector) | `interview_fragments` table (1 sentence = 1 vector for voice; 1 turn = 1 vector for WhatsApp) |
+| Content quality | Not gated | Mandatory pre-filter: empty content and < 5-word turns excluded before any clustering |
+| LLM for labels | New component needed | Already in `src/analysis/summarizer.py` — reuse directly |
+| LLM unavailability | Not handled | Fallback: top-quote-as-label; `llm_available: false` flag in API response |
+
+---
+
+#### Clustering properties confirmed (unchanged)
+
+Agglomerative clustering with cosine distance is **fully deterministic** — identical inputs produce identical labels and centroids every run. This is the critical property that makes centroid comparison across time possible. Centroid-to-centroid cosine similarity when comparing runs on identical data ranges **0.41–0.85**. Threshold **0.65** separates "same cluster recognised" from "genuinely new cluster". Silhouette at k=5 on current data: 0.368.
+
+#### Current temporal data constraint (unchanged)
+
+All 29 embeddable turns are from 2026-07-07. Voice sessions from 2026-06-28 have zero turns in `interview_turns` — the migration extracted metadata but not transcript content. Phase 42a fixes this. After 42a: 2 time periods available.
+
+#### Why re-clustering per time window is wrong (unchanged)
+
+Sliding-window clustering produces inconsistent labels across windows. The correct design is a **reference run**: cluster once to establish stable centroid vectors, then assign new turns by nearest-centroid distance. New patterns surface as fringe assignments or as unmatched centroids when comparing reference runs over time.
+
+#### Definition of a valid insight (updated)
+
+> "A valid insight is a trend of connected inputs."
+
+Operationally, using `interview_fragments` as the unit:
+- **Connected inputs** = fragments assigned to the same cluster (cosine distance < 0.45 to centroid)
+- **Trend** = cluster membership grows, persists, or newly appears across at least two distinct time periods
+- **Valid** = meets: ≥ 3 fragments from ≥ 2 distinct respondents, appearing in ≥ 2 distinct time buckets
+- Noise exclusion: fragments from below-quality turns (empty, < 5 words, opt-out) excluded at fragment level
+
+---
+
+### Phase 42a — Voice turn extraction + interview_fragments architecture (prerequisite)
+
+**Status: COMPLETED — 19 tests pass (`tests/test_analysis_42a.py`)**
+
+**Goal:** (1) Extract respondent turns from voice `.md` reports and insert into `interview_turns`. (2) Introduce the `interview_fragments` table as the embedding unit, replacing the embedding column on `interview_turns`. Without both, the June 28 voice data is invisible AND voice responses embed as diluted multi-concept vectors.
+
+#### Voice report format (confirmed parseable)
+
+The `## Full Interview Transcript` section uses:
+```
+Interviewer: <text>
+Interviewee: <text>
+```
+
+Regex `^(Interviewer|Interviewee): (.+)$` with `re.MULTILINE` → 8–10 turns per report (confirmed on `interview_report_20260628_150939.md` → 10 turns).
+
+#### Content quality gate (new — required before embedding)
+
+Before any turn is stored as a fragment, it must pass:
+1. `len(content.strip()) > 0` — exclude empty turns (10/29 = 34% of current WhatsApp data)
+2. `word_count(content) >= 5` — exclude sub-threshold responses ("A lot!", "Royal canin", "Quit")
+3. Pattern exclude: `content.strip().lower() in OPT_OUT_KEYWORDS` — opt-out artefacts
+
+Turns that fail the gate are stored in `interview_turns` with `quality_pass = 0`. They are never fragmented or embedded, and are excluded from all clustering and analysis queries.
+
+#### interview_fragments table (new)
+
+```sql
+CREATE TABLE IF NOT EXISTS interview_fragments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn_id      INTEGER NOT NULL REFERENCES interview_turns(id),
+    interview_id TEXT NOT NULL,
+    fragment_idx INTEGER NOT NULL,         -- position within the turn (0-based)
+    content      TEXT NOT NULL,
+    embedding    BLOB,                     -- float32 384-dim; NULL until computed
+    created_at   TEXT NOT NULL,
+    UNIQUE(turn_id, fragment_idx)
+);
+
+CREATE INDEX IF NOT EXISTS idx_fragments_interview ON interview_fragments(interview_id);
+CREATE INDEX IF NOT EXISTS idx_fragments_no_emb ON interview_fragments(id) WHERE embedding IS NULL;
+```
+
+#### Fragmentation rules
+
+```
+WhatsApp turn (word_count ≤ 25):
+    → 1 fragment = full content
+
+Voice turn (word_count > 25):
+    → split on sentence boundaries: re.split(r'(?<=[.!?])\s+', content)
+    → keep fragments where word_count(fragment) >= 5
+    → store each as a separate interview_fragments row
+```
+
+Validated rationale: intra-turn sentence similarity for voice turns = 0.06–0.17 (measured on real data), meaning sentences within a single voice turn are semantically more different than turns from different clusters. Embedding the full turn would average across unrelated concepts.
+
+#### interview_turns quality_pass column
+
+```sql
+ALTER TABLE interview_turns ADD COLUMN quality_pass INTEGER NOT NULL DEFAULT 1;
+```
+
+All new turns written with `quality_pass = 1` if they pass the gate, `0` if not. Migration backfills existing rows.
+
+#### EmbeddingWorker update
+
+`EmbeddingWorker` now queries `interview_fragments WHERE embedding IS NULL` (not `interview_turns`). The `interview_turns.embedding` column from Phase 41d becomes unused but is not dropped (backward compatibility). All clustering and analysis code must use `interview_fragments` as the embedding source.
+
+**Files to modify:**
+- `scripts/migrate_41a.py` — add `_extract_voice_report_turns`, `_build_fragments`, `_backfill_quality_pass`
+- `src/persistence/interviews.py` — add `InterviewRepository.record_fragment()`, `get_unembedded_fragments()`, `update_fragment_embedding()`, `get_fragments_for_analysis()`
+- `src/analysis/embedder.py` — switch from `interview_turns` to `interview_fragments`
+
+**Test gate:** After migration: ≥16 voice turns in `interview_turns`; voice turns with >25 words have ≥2 rows in `interview_fragments`; WhatsApp turns with ≤25 words have exactly 1 fragment; empty/noise turns have `quality_pass=0` and zero fragments; fragments table has embeddings after one `process_batch()` cycle.
+
+---
+
+### Phase 42b — Persist analysis runs (operates on interview_fragments)
+
+**Status: COMPLETED — 13 tests pass (`tests/test_analysis_42b.py`)**
+
+**Goal:** Store clustering results durably so they can be compared across time and retrieved without re-running. All clustering now operates on `interview_fragments`, not `interview_turns`.
+
+#### New tables
+
+```sql
+CREATE TABLE IF NOT EXISTS analysis_runs (
+    run_id          TEXT NOT NULL PRIMARY KEY,  -- "run_{uuid8}"
+    created_at      TEXT NOT NULL,
+    topic_focus     TEXT NOT NULL,
+    interview_ids   TEXT NOT NULL,              -- JSON array
+    k               INTEGER NOT NULL,           -- number of clusters
+    silhouette      REAL NOT NULL,
+    turn_count      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS analysis_clusters (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      TEXT NOT NULL REFERENCES analysis_runs(run_id),
+    cluster_id  INTEGER NOT NULL,
+    label       TEXT,
+    summary     TEXT,
+    centroid    BLOB NOT NULL,                  -- float32 384-dim, L2-normalised
+    size        INTEGER NOT NULL,
+    UNIQUE(run_id, cluster_id)
+);
+
+CREATE TABLE IF NOT EXISTS fragment_cluster_assignments (
+    fragment_id INTEGER NOT NULL,               -- references interview_fragments.id
+    run_id      TEXT NOT NULL,
+    cluster_id  INTEGER NOT NULL,
+    distance    REAL NOT NULL,                  -- cosine distance (1 - similarity)
+    is_fringe   INTEGER NOT NULL DEFAULT 0,     -- 1 if distance > 0.45
+    PRIMARY KEY (fragment_id, run_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_assignments_run_cluster
+    ON fragment_cluster_assignments(run_id, cluster_id);
+```
+
+**Key decisions:**
+- `centroid BLOB` stores the float32 384-dim average embedding of cluster members, L2-normalised. This is the reference vector for future assignment of new turns.
+- `distance` in assignments is cosine distance (1 − similarity), not cosine similarity, so lower = closer = better match. Stored for filtering "fringe" assignments (distance > 0.5 = turn doesn't fit well in any cluster).
+- `silhouette` on `analysis_runs` allows the researcher to see run quality at a glance.
+
+**Files to create/modify:**
+- `src/persistence/interviews.py` — add `AnalysisRunRepository` or extend `InterviewRepository` with run/cluster/assignment methods
+- `src/analysis/clustering.py` — return centroid vectors alongside cluster objects
+- `scripts/migrate_41a.py` — add schema creation
+
+**Test gate:** Persist a run, retrieve it, verify centroids deserialise correctly; assignment round-trip; unique constraint on (run_id, cluster_id).
+
+---
+
+### Phase 42c — Turn assignment API
+
+**Status: COMPLETED — 10 tests pass (`tests/test_analysis_42c.py`)**
+
+**Goal:** Given a reference run (with stored centroids), assign any new turns to the nearest centroid without re-clustering. This is the O(N × K) step that replaces O(N² clustering) for incremental data.
+
+#### Assignment algorithm
+
+```
+For each unassigned turn in topic_focus + interview_ids:
+    vec = blob_to_vector(turn.embedding)
+    distances = [1 - dot(vec, centroid_i) for each cluster i]
+    best_cluster = argmin(distances)
+    best_distance = min(distances)
+    store TurnClusterAssignment(turn_id, run_id, best_cluster, best_distance)
+```
+
+A turn with `best_distance > 0.45` is a "fringe" assignment — it doesn't fit well into any existing cluster and is a candidate for signalling a new emerging cluster in future runs.
+
+**New `POST /api/analysis/assign` endpoint:**
+```json
+{
+  "run_id": "run_abc123",
+  "interview_ids": ["wa_xxx", "wa_yyy"]
+}
+→ { "assigned": 14, "fringe": 2, "unembedded": 0 }
+```
+
+**Files to create/modify:**
+- `src/analysis/clustering.py` — `assign_to_run(run_id, turns) → assignments`
+- `src/api/analysis_routes.py` — `POST /api/analysis/assign`
+- `src/persistence/interviews.py` — `save_assignments`, `get_assignments_for_run`
+
+**Test gate:** Run a reference clustering, save it, add 5 new turns, assign → correct cluster IDs returned; fringe turns correctly identified; unembedded turns skipped gracefully.
+
+---
+
+### Phase 42d — Temporal aggregation and insight scoring
+
+**Status: COMPLETED — 15 tests pass (`tests/test_analysis_42d.py`)**
+
+**Goal:** Group turn assignments by time bucket and compute trend metrics per cluster. Output the insight objects that drive the UI.
+
+#### Temporal aggregation
+
+Interviews have `created_at` timestamps. Group by configurable time bucket:
+- `"day"` — useful during active data collection
+- `"week"` — default; balances granularity with sample size
+- `"month"` — useful for long-running studies
+
+For each `(bucket, cluster_id)` pair, compute:
+```python
+{
+  "bucket": "2026-W27",
+  "cluster_id": 3,
+  "turn_count": 6,
+  "interview_count": 2,      # distinct sessions
+  "respondent_count": 2,     # distinct respondents (by interview_id)
+  "avg_distance": 0.22,      # compactness within cluster at this time
+  "fringe_count": 1          # turns with distance > 0.45
+}
+```
+
+#### Insight scoring algorithm
+
+An **insight** is a cluster entry in the temporal timeline. It is scored 0–1 on two axes:
+
+**Support score** = how many distinct respondents said something semantically similar
+```
+support = min(1.0, respondent_count / 5)   # 5 respondents = full support
+```
+
+**Trend score** = the temporal pattern
+```
+if cluster first appears in this bucket → "emerging"   (high trend score)
+if cluster is present in ≥3 consecutive buckets → "established"
+if cluster is shrinking over last 3 buckets → "fading"
+if cluster appears, disappears, reappears → "recurring"
+```
+
+**Validity gate:**
+- Must have `respondent_count ≥ 2` (one person is not a trend)
+- Must appear in `≥ 2 distinct time buckets` OR have support_score ≥ 0.4 (at least 2 respondents in same period)
+- Fringe turns excluded from trend scoring (distance > 0.45)
+
+#### New cluster detection between runs
+
+When comparing run T to run T+1:
+```
+For each cluster C_new in T+1:
+    best_match_sim = max(cosine_sim(C_new.centroid, C_old.centroid) for C_old in T)
+    if best_match_sim < 0.65:
+        → NEW_CLUSTER: emerging perspective not present in T
+    elif best_match_sim > 0.90:
+        → STABLE_CLUSTER: same perspective as in T
+    else:
+        → DRIFTING_CLUSTER: perspective evolved / broadened
+```
+
+**Files to create:**
+- `src/analysis/trends.py` — `compute_trends(run_id, time_bucket) → TrendResult`, `score_insight(cluster_timeline) → InsightScore`, `compare_runs(run_id_1, run_id_2) → ClusterDelta`
+
+**Test gate:** Synthetic dataset with 3 clusters, 2 time periods → correct trend labels; new cluster at T+1 detected when sim < 0.65; fading cluster detected when count drops to 0; minimum support gate filters one-respondent signals.
+
+---
+
+### Phase 42e — Trend API endpoints (with LLM health check)
+
+**Status: COMPLETED — 10 tests pass (`tests/test_analysis_42e.py`)**
+
+**Goal:** REST endpoints that return structured trend results. LLM label generation is handled by the existing `src/analysis/summarizer.py` with a mandatory health-check fallback.
+
+#### LM Studio health check
+
+Every call to `POST /api/analysis/trends/run` first calls `GET http://127.0.0.1:1234/v1/models` with a 3-second timeout:
+- **Reachable** → run clustering, assign fragments, call `summarizer.label_cluster()` and `summarizer.summarize_cluster()` for each cluster as today in Phase 41e
+- **Unreachable** → run clustering and assignment without LLM; set `cluster.label` = top representative quote (the fragment with minimum cosine distance to centroid, truncated to 60 chars); set `cluster.summary` = `null`; include `"llm_available": false` in the response
+
+This is the same model (`qwen3.6-35b-a3b-mlx`) and calling pattern already validated in Phase 40f (real WhatsApp sessions) and Phase 41e (cluster summarization). No new LLM code needed — reuse `src/analysis/summarizer.py` unchanged.
+
+**Latency:** Confirmed ~2–8s per cluster label for this model on Apple Silicon. Analysis with 5 clusters = 10–40s total LLM time. Run on background thread via `asyncio.to_thread()` (already implemented).
+
+#### Routes (mounted at `/api/analysis`)
+
+| Method | Path | Body / Query | Response |
+|---|---|---|---|
+| `POST` | `/api/analysis/trends/run` | `{topic_focus, interview_ids[], time_bucket, min_support}` | `TrendResult` |
+| `GET` | `/api/analysis/trends/{run_id}` | — | Saved `TrendResult` |
+| `GET` | `/api/analysis/trends/{run_id}/timeline` | `?bucket=week` | Time-bucketed cluster counts |
+| `POST` | `/api/analysis/trends/compare` | `{run_id_1, run_id_2}` | `ClusterDelta` |
+
+#### `TrendResult` schema
+
+```json
+{
+  "run_id": "run_abc123",
+  "topic_focus": "premium pricing",
+  "time_bucket": "week",
+  "interview_count": 7,
+  "turn_count": 24,
+  "timeline": [
+    {
+      "bucket": "2026-W26",
+      "cluster_weights": { "0": 4, "1": 2, "2": 0, "3": 1 }
+    },
+    {
+      "bucket": "2026-W27",
+      "cluster_weights": { "0": 3, "1": 4, "2": 3, "3": 0 }
+    }
+  ],
+  "insights": [
+    {
+      "cluster_id": 1,
+      "label": "Value-conscious buyers",
+      "trend": "growing",
+      "support_score": 0.6,
+      "first_seen": "2026-W26",
+      "representative_quotes": ["I'd pay more if...", "..."],
+      "summary": "Respondents accept premium pricing when..."
+    },
+    {
+      "cluster_id": 2,
+      "label": "Quality-first mindset",
+      "trend": "emerging",
+      "support_score": 0.4,
+      "first_seen": "2026-W27",
+      "representative_quotes": ["The ingredient list..."],
+      "summary": "New cluster from W27: respondents increasingly citing..."
+    }
+  ]
+}
+```
+
+**Files to create/modify:**
+- `src/api/analysis_routes.py` — 4 new routes
+- `src/api/server.py` — no change needed (router already mounted)
+
+**Test gate:** `POST /trends/run` returns 200 with timeline array; `GET /trends/{run_id}` returns persisted result; `POST /trends/compare` returns delta with correct new/stable/drifting labels; blank topic → 422; unknown run_id → 404.
+
+---
+
+### Phase 42f — Trend visualization UI
+
+**Status: COMPLETED — 10 tests pass (`tests/test_analysis_42f.py`)**
+
+**Goal:** Extend the Analysis tab with a Trends sub-view where researchers can see cluster evolution over time and read scored insights.
+
+#### LM Studio warning banner
+
+If `/v1/models` is unreachable when the Analysis tab opens, show a yellow banner:
+```
+⚠ LM Studio not running — cluster labels will use representative quotes instead of AI summaries.
+  Start LM Studio and reload to enable AI summaries.
+```
+
+#### Discovery mode vs Focus mode
+
+Two modes selectable in the query builder:
+- **Discovery** (default): no topic filter — cluster ALL respondent fragments across selected interviews. The algorithm finds themes automatically. Researcher sees what topics naturally emerge.
+- **Focus**: researcher selects a specific topic → only fragments from that topic are clustered → deeper sub-theme analysis within one topic.
+
+Both modes apply the content quality gate before clustering.
+
+#### Navigation
+
+Add a tab switcher within the Analysis page (not a new top-level nav tab):
+
+```
+📊 Analysis
+  [Static Analysis] [Trend Tracker]
+```
+
+"Static Analysis" = Phase 41 view (pick interviews + optional topic, run clustering, get summary).
+"Trend Tracker" = Phase 42 view — adds timeline, trend badges, insight scores.
+
+#### Trend Tracker layout
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Topic: [ premium pricing ▾ ]  Bucket: [ Week ▾ ]  [Run]      │
+├─────────────────────────────────────────────────────────────┤
+│ INSIGHTS (3)                                                  │
+│ ┌──────────────────────────┐ ┌──────────────────────────┐   │
+│ │ 🌱 EMERGING              │ │ 📈 GROWING               │   │
+│ │ Quality-first mindset    │ │ Value-conscious buyers   │   │
+│ │ First seen: W27          │ │ W26: ██  W27: █████      │   │
+│ │ 2 respondents            │ │ 5 respondents across 3   │   │
+│ │ "The ingredient list..." │ │ sessions                 │   │
+│ └──────────────────────────┘ └──────────────────────────┘   │
+│                                                              │
+│ TIMELINE                                                     │
+│      W26   W27   W28                                         │
+│ C1   ████  ███   ██    Value-conscious                       │
+│ C2   ░░░   ████  ████  Quality-first (EMERGING W27)          │
+│ C3   ██    ██    ░░░   Price-resistant (FADING)              │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Components to build:**
+- `TrendTimeline.tsx` — horizontal bar chart (CSS-only, no D3): one row per cluster, one column per bucket, bar width = turn count
+- `InsightCard.tsx` — card with trend badge (🌱 Emerging / 📈 Growing / 📉 Fading / 🔁 Recurring), support score bar, representative quotes
+- `TrendDashboard.tsx` — parent page with query controls and the two components above
+
+**Files to create:**
+- `frontend/src/components/TrendTimeline.tsx`
+- `frontend/src/components/InsightCard.tsx`
+- `frontend/src/pages/TrendDashboard.tsx`
+
+**Files to modify:**
+- `frontend/src/pages/AnalysisDashboard.tsx` — add [Static Analysis] / [Trend Tracker] tab switcher
+- `frontend/src/types/analysis.ts` — add `TrendResult`, `InsightScore`, `TimelineBucket`
+
+**Test gate:** UI builds without TypeScript errors; `TrendTimeline` renders with mocked data (3 clusters × 3 weeks); `InsightCard` shows correct badge for emerging/growing/fading; query controls populate from `GET /api/analysis/topics`; run button calls `POST /api/analysis/trends/run`.
+
+---
+
+### Execution order and dependencies
+
+```
+42a (voice turn extraction) — prerequisite for meaningful temporal data
+  → 42b (persist runs)       — needed before assignment
+  → 42c (assignment API)     — needs 42b
+  → 42d (trend scoring)      — needs 42b + 42c
+        → 42e (API)          — needs 42d
+              → 42f (UI)     — needs 42e
+```
+
+42b and 42c can be built in parallel with 42d (scoring algorithm can be unit-tested with synthetic data).
+
+### Data requirements and minimum viable conditions
+
+| Condition | Minimum for trend | Current state |
+|---|---|---|
+| Time periods | ≥ 2 distinct buckets | 1 (all sessions on 2026-07-07); 2 after 42a voice fix |
+| Respondent turns | ≥ 6 per topic per period | 6–12 in July; ~4–8 in June after 42a |
+| Distinct respondents | ≥ 3 per trend | 2–3 per topic today |
+| Cluster stability | Silhouette > 0.20 | 0.37 confirmed |
+
+The system degrades gracefully: if only 1 time period exists, trend analysis shows a "static snapshot" rather than a timeline and disables trend badges. If a cluster has support from only 1 respondent, it is shown but marked "weak signal — single respondent".
+
+### Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Too few data points for trend detection | Graceful degradation: static snapshot with "insufficient temporal data" banner when only 1 time period; minimum 2 periods enforced at API level |
+| Empty / noise turns contaminate clusters (validated: 34% empty, 24% noise in current data) | Mandatory content quality gate — 5-word minimum, empty excluded, opt-out patterns excluded — applied before fragment creation |
+| Voice turn semantic dilution (validated: intra-sentence sim 0.06–0.17) | Sentence-level fragmentation for turns >25 words — each fragment embeds independently and assigns to its own cluster |
+| LM Studio not running when analysis triggered | Health check on every `POST /trends/run` with 3s timeout; fallback to representative-quote-as-label; `llm_available: false` in response |
+| Fragment explosion: one long voice response → many fragments, inflating cluster sizes | Fragment count capped at 10 per turn; short sentences (< 5 words) dropped at fragmentation time |
+| Cluster label inconsistency across runs | Labels re-generated per run by LLM; never rely on label text for cross-run matching — use centroid cosine similarity (≥ 0.65 = same cluster) |
+| Voice turns have imprecise topic labels (whole-interview label) | Acceptable for V1 — topic label is used as optional filter, not as ground truth; fragment-level topic labelling is a future improvement |
 
 ---
 

@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS wa_sessions (
     window_expires_at TEXT,
     idle_expires_at TEXT,
     respondent_tz   TEXT NOT NULL DEFAULT 'UTC',
-    created_at      TEXT NOT NULL
+    created_at      TEXT NOT NULL,
+    target_topics   TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_per_phone
@@ -65,7 +66,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_per_phone
 _SELECT_COLS = """
     phone_e164, interview_id, status, turn_count, max_turns,
     created_at, last_inbound_at, last_outbound_at,
-    window_expires_at, idle_expires_at, respondent_tz
+    window_expires_at, idle_expires_at, respondent_tz, target_topics
 """
 
 
@@ -82,6 +83,7 @@ class WaSession:
     window_expires_at: str | None
     idle_expires_at: str | None
     respondent_tz: str
+    target_topics: list[str] = None  # type: ignore[assignment]
 
     @property
     def is_active(self) -> bool:
@@ -121,6 +123,12 @@ class WASessionRepository:
         conn.row_factory = aiosqlite.Row
         await conn.executescript(_DDL)
         await conn.commit()
+        # Migrate: add target_topics column to existing tables
+        try:
+            await conn.execute("ALTER TABLE wa_sessions ADD COLUMN target_topics TEXT")
+            await conn.commit()
+        except Exception:
+            pass  # Column already exists
         return cls(conn)
 
     async def close(self) -> None:
@@ -137,6 +145,12 @@ class WASessionRepository:
     # ------------------------------------------------------------------
 
     def _row(self, row: aiosqlite.Row) -> WaSession:
+        import json as _json
+        raw_topics = row["target_topics"]
+        try:
+            topics = _json.loads(raw_topics) if raw_topics else []
+        except Exception:
+            topics = []
         return WaSession(
             phone_e164=row["phone_e164"],
             interview_id=row["interview_id"],
@@ -149,6 +163,7 @@ class WASessionRepository:
             window_expires_at=row["window_expires_at"],
             idle_expires_at=row["idle_expires_at"],
             respondent_tz=row["respondent_tz"],
+            target_topics=topics,
         )
 
     async def get_active_by_phone(self, phone_e164: str) -> WaSession | None:
@@ -174,17 +189,20 @@ class WASessionRepository:
         max_turns: int = 10,
         respondent_tz: str = "UTC",
         idle_expiry_hours: int = 48,
+        target_topics: list[str] | None = None,
     ) -> WaSession:
         """Insert an invited session. Raises IntegrityError if phone already active."""
+        import json as _json
+        topics_json = _json.dumps(target_topics or [])
         await self._conn.execute(
             """INSERT INTO wa_sessions
                (phone_e164, interview_id, status, turn_count, max_turns,
-                window_expires_at, idle_expires_at, respondent_tz, created_at)
-               VALUES (?, ?, 'invited', 0, ?, ?, ?, ?, ?)""",
+                window_expires_at, idle_expires_at, respondent_tz, created_at, target_topics)
+               VALUES (?, ?, 'invited', 0, ?, ?, ?, ?, ?, ?)""",
             (
                 phone_e164, interview_id, max_turns,
                 _in_hours(24), _in_hours(idle_expiry_hours),
-                respondent_tz, _now(),
+                respondent_tz, _now(), topics_json,
             ),
         )
         await self._conn.commit()

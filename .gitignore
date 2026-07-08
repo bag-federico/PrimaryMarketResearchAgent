@@ -6,3 +6,10 @@ reports/
 .venv/
 tts_venv/
 models/
+
+# Interview data — NEVER commit (respondent privacy)
+data/reports/
+data/checkpoints.sqlite
+data/checkpoints.sqlite-shm
+data/checkpoints.sqlite-wal
+interview_report_*.md

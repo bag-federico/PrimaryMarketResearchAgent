@@ -58,6 +58,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _mask_phone_ref(phone: str) -> str:
+    if len(phone) <= 6:
+        return phone
+    return phone[:3] + "···" + phone[-3:]
+
+
 def _parse_iso(s: str | None) -> datetime | None:
     if not s:
         return None
@@ -75,10 +81,12 @@ class TurnEngine:
         config: WhatsAppConfig,
         db: WADatabase,
         sessions: WASessionRepository,
+        interviews: Any = None,  # InterviewRepository | None — injected for Phase 41c
     ) -> None:
         self._config = config
         self._db = db
         self._sessions = sessions
+        self._interviews = interviews  # may be None; turn writes are best-effort
         self._shaper = WhatsAppShaper()
         # interview_id -> compiled graph app (lazy, per-session)
         self._graph_apps: dict[str, Any] = {}
@@ -90,6 +98,8 @@ class TurnEngine:
         self._phone_locks: dict[str, asyncio.Lock] = {}
         # interview_id -> research topics (set at kickoff, used for initial state)
         self._session_topics: dict[str, list[str]] = {}
+        # interview_id -> running turn counter for interview_turns.turn_number
+        self._turn_counters: dict[str, int] = {}
 
     @property
     def config(self) -> WhatsAppConfig:
@@ -229,6 +239,20 @@ class TurnEngine:
             return None
 
         await self._sessions.touch_outbound(interview_id)
+
+        # Persist structured turn rows (best-effort, non-blocking)
+        topic = result.get("topic_coverage") and next(
+            (k for k, v in result.get("topic_coverage", {}).items() if v != "unaddressed"),
+            None,
+        )
+        await self._persist_turns(
+            interview_id=interview_id,
+            respondent_text=respondent_input,
+            interviewer_text=shaped,
+            modality=modality,
+            topic=topic,
+        )
+
         return utterance
 
     async def kickoff(
@@ -278,7 +302,8 @@ class TurnEngine:
         # Create session in invited state using the injected repo
         try:
             session = await self._sessions.create(
-                phone, interview_id, max_turns=max_turns, respondent_tz=respondent_tz
+                phone, interview_id, max_turns=max_turns, respondent_tz=respondent_tz,
+                target_topics=topics,
             )
         except _sqlite3.IntegrityError:
             raise ValueError(
@@ -306,6 +331,19 @@ class TurnEngine:
                 )
             except Exception:
                 logger.exception("Failed to send invite template for phone=%s", phone)
+
+        # Register in unified interview registry (best-effort)
+        if self._interviews:
+            try:
+                await self._interviews.upsert_interview(
+                    interview_id=interview_id,
+                    channel="whatsapp",
+                    target_topics=topics,
+                    status="running",
+                    respondent_ref=_mask_phone_ref(phone),
+                )
+            except Exception as e:
+                logger.debug("Failed to register WA interview %s: %s", interview_id, e)
 
         return {
             "session_id": session.interview_id,
@@ -472,10 +510,11 @@ class TurnEngine:
         app = builder.compile(checkpointer=checkpointer, interrupt_after=["interviewer"])
 
         # Initial state — WhatsApp uses turn-based, not time-based.
-        # Use topics stored at kickoff; fall back to defaults if engine was restarted.
-        target_topics = self._session_topics.get(
-            interview_id,
-            ["specialty pet food brand perception", "premium pricing willingness", "natural ingredient trust", "purchase decision drivers"],
+        # Priority: DB-persisted topics (set at kickoff) → in-memory cache → hardcoded fallback.
+        target_topics = (
+            (session.target_topics if session.target_topics else None)
+            or self._session_topics.get(interview_id)
+            or ["specialty pet food brand perception", "premium pricing willingness", "natural ingredient trust", "purchase decision drivers"]
         )
         # Place report in same directory as the checkpoint DB so tests using a
         # tmpdir don't get FileNotFoundError writing to ./data/reports/
@@ -495,6 +534,45 @@ class TurnEngine:
         state["time_elapsed_mins"] = 0.0
 
         return app, state
+
+    # ------------------------------------------------------------------
+    # Persistence (Phase 41c)
+    # ------------------------------------------------------------------
+
+    async def _persist_turns(
+        self,
+        interview_id: str,
+        respondent_text: str,
+        interviewer_text: str,
+        modality: str,
+        topic: str | None,
+    ) -> None:
+        """Write respondent + interviewer turns to interview_turns (best-effort)."""
+        if not self._interviews:
+            return
+        try:
+            n = self._turn_counters.get(interview_id, 0)
+            n += 1
+            await self._interviews.record_turn(
+                interview_id=interview_id,
+                turn_number=n * 2 - 1,
+                role="respondent",
+                content=respondent_text,
+                topic=topic,
+                modality=modality,
+            )
+            if interviewer_text:
+                await self._interviews.record_turn(
+                    interview_id=interview_id,
+                    turn_number=n * 2,
+                    role="interviewer",
+                    content=interviewer_text,
+                    topic=topic,
+                    modality="text",
+                )
+            self._turn_counters[interview_id] = n
+        except Exception as e:
+            logger.debug("Failed to persist WA turns for %s: %s", interview_id, e)
 
     # ------------------------------------------------------------------
     # Helpers

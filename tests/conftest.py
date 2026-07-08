@@ -9,11 +9,14 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def reset_wa_singletons():
-    """Reset WhatsApp channel singletons before each test."""
+    """Reset module-level singletons before each test."""
     from src.channels.whatsapp.debounce import reset_debouncer
     from src.channels.whatsapp.sweeper import reset_sweeper
+    from src.analysis.embedder import reset_embedding_worker
     reset_debouncer()
     reset_sweeper()
+    reset_embedding_worker()
     yield
     reset_debouncer()
     reset_sweeper()
+    reset_embedding_worker()

@@ -223,29 +223,43 @@ async def _handle_interview_turn(
 ) -> None:
     """Interview mode: advance the graph one turn via the turn engine."""
     from src.channels.whatsapp.turn_engine import TurnEngine
+    from src.persistence.interviews import InterviewRepository
 
-    async with await WADatabase.open(db_path) as db:
-        async with await WASessionRepository.open(db_path) as sessions:
-            engine = TurnEngine(cfg, db, sessions)
+    # Check if this is a START reply to an invited session
+    async with await WASessionRepository.open(db_path) as _sessions_check:
+        session = await _sessions_check.get_active_by_phone(phone)
+        is_start = (
+            session is not None
+            and session.status == "invited"
+            and body.strip().upper() in ("START", "INICIAR", "BEGIN")
+        )
 
-            # Check if this is a START reply to an invited session
-            session = await sessions.get_active_by_phone(phone)
-            if session and session.status == "invited" and body.strip().upper() in ("START", "INICIAR", "BEGIN"):
-                await engine.handle_start(phone, interview_id)
-                return
+    if is_start:
+        async with await WADatabase.open(db_path) as db:
+            async with await WASessionRepository.open(db_path) as sessions:
+                async with await InterviewRepository.open(db_path) as interviews:
+                    engine = TurnEngine(cfg, db, sessions, interviews=interviews)
+                    await engine.handle_start(phone, interview_id)
+        return
 
-            # Debounce multi-message answers before advancing the graph
-            from src.channels.whatsapp.debounce import get_debouncer
+    # Normal turn — debounce then advance.
+    # _do_advance opens its own connections so the debounced asyncio task
+    # does not use connections that were already closed by the time it fires.
+    from src.channels.whatsapp.debounce import get_debouncer
 
-            async def _do_advance(body: str, **_kw: object) -> None:
-                await engine.handle_inbound(
-                    phone=phone,
-                    body=body,
-                    interview_id=interview_id,
-                    num_media=num_media,
-                    voice_note_url=media_url,
-                    media_content_type=media_content_type,
-                )
+    async def _do_advance(body: str, **_kw: object) -> None:
+        async with await WADatabase.open(db_path) as db:
+            async with await WASessionRepository.open(db_path) as sessions:
+                async with await InterviewRepository.open(db_path) as interviews:
+                    engine = TurnEngine(cfg, db, sessions, interviews=interviews)
+                    await engine.handle_inbound(
+                        phone=phone,
+                        body=body,
+                        interview_id=interview_id,
+                        num_media=num_media,
+                        voice_note_url=media_url,
+                        media_content_type=media_content_type,
+                    )
 
-            debouncer = get_debouncer(float(cfg.debounce_seconds))
-            await debouncer.submit(phone=phone, body=body, handler=_do_advance)
+    debouncer = get_debouncer(float(cfg.debounce_seconds))
+    await debouncer.submit(phone=phone, body=body, handler=_do_advance)

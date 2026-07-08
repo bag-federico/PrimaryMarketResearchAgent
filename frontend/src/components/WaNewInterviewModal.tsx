@@ -16,6 +16,7 @@ function WaNewInterviewModal({ onClose, onCreated }: WaNewInterviewModalProps) {
   const [topicsText, setTopicsText] = useState('')
   const [maxTurns, setMaxTurns] = useState(10)
   const [tz, setTz] = useState('UTC')
+  const [force, setForce] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [success, setSuccess] = useState(false)
@@ -43,7 +44,7 @@ function WaNewInterviewModal({ onClose, onCreated }: WaNewInterviewModalProps) {
       const res = await fetch('/api/whatsapp/kickoff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone, topics, max_turns: maxTurns, respondent_tz: tz }),
+        body: JSON.stringify({ phone, topics, max_turns: maxTurns, respondent_tz: tz, force }),
       })
       const data = await res.json()
       if (!res.ok) {
@@ -140,9 +141,36 @@ function WaNewInterviewModal({ onClose, onCreated }: WaNewInterviewModalProps) {
               </div>
             </div>
 
+            {/* Force restart */}
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 10,
+                marginTop: 16,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={force}
+                onChange={(e) => setForce(e.target.checked)}
+                style={{ marginTop: 2, flexShrink: 0 }}
+              />
+              <span style={{ fontSize: 13, color: '#374151', lineHeight: 1.5 }}>
+                <strong>Force restart</strong> — expire the existing active session for this number
+                and start a fresh interview. Use when the respondent needs to begin again.
+              </span>
+            </label>
+
             {error && (
               <div style={{ marginTop: 12, padding: '8px 12px', background: '#fef2f2', color: '#991b1b', borderRadius: 6, fontSize: 13 }}>
                 {error}
+                {error.includes('active session') && !force && (
+                  <div style={{ marginTop: 6, fontWeight: 600 }}>
+                    ↑ Check "Force restart" above to replace it.
+                  </div>
+                )}
               </div>
             )}
 

@@ -3,6 +3,7 @@ import RespondentLanding from './pages/RespondentLanding'
 import RespondentView from './pages/RespondentView'
 import ControlRoom from './pages/ControlRoom'
 import WhatsAppDashboard from './pages/WhatsAppDashboard'
+import AnalysisDashboard from './pages/AnalysisDashboard'
 
 const LAST_VOICE_KEY = 'lastVoiceInterviewId'
 
@@ -29,6 +30,7 @@ function App() {
       <Route path="/researcher" element={<ControlRoomRoute />} />
       <Route path="/researcher/:interviewId" element={<ControlRoomRoute />} />
       <Route path="/whatsapp" element={<WhatsAppDashboard />} />
+      <Route path="/analysis" element={<AnalysisDashboard />} />
     </Routes>
   )
 }

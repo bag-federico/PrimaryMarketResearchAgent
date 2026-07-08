@@ -67,6 +67,7 @@ class KickoffRequest(BaseModel):
     topics: list[str]
     max_turns: int = 10
     respondent_tz: str = "UTC"
+    force: bool = False  # expire existing active session and start fresh
 
     @field_validator("phone")
     @classmethod
@@ -200,6 +201,7 @@ async def kickoff_interview(
             topics=body.topics,
             max_turns=body.max_turns,
             respondent_tz=body.respondent_tz,
+            force=body.force,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
