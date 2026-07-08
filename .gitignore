@@ -6,10 +6,12 @@ reports/
 .venv/
 tts_venv/
 models/
+.DS_Store
 
 # Interview data — NEVER commit (respondent privacy)
-data/reports/
-data/checkpoints.sqlite
-data/checkpoints.sqlite-shm
-data/checkpoints.sqlite-wal
+data/
 interview_report_*.md
+
+# Landing page — deployed separately via Vercel
+SONDEA_HTML/
+sondea_HTML/

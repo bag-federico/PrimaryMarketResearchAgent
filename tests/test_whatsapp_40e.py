@@ -30,7 +30,7 @@ from src.channels.whatsapp.debounce import Debouncer, reset_debouncer
 from src.channels.whatsapp.sweeper import ExpirySweeper
 from src.persistence.wa_sessions import WASessionRepository
 
-TEST_PHONE = "+34666278061"
+TEST_PHONE = "+15550001234"
 TEST_PHONE2 = "+12125550100"
 
 

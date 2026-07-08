@@ -48,7 +48,7 @@ TEST_ACCOUNT_SID = "ACtest00000000000000000000000000"
 TEST_AUTH_TOKEN = "aaaabbbbccccddddeeeeffffaaaabbbb"
 TEST_FROM = "whatsapp:+14155238886"
 TEST_PUBLIC_URL = "https://test.example.com"
-TEST_PHONE = "+34666278061"
+TEST_PHONE = "+15550001234"
 WEBHOOK_PATH = "/api/webhooks/twilio/whatsapp"
 STATUS_PATH = "/api/webhooks/twilio/status"
 WEBHOOK_URL = TEST_PUBLIC_URL + WEBHOOK_PATH
@@ -573,7 +573,7 @@ async def test_status_callback(db_path):
     status_params = {
         "MessageSid": "SMstatus123",
         "MessageStatus": "delivered",
-        "To": "whatsapp:+34666278061",
+        "To": "whatsapp:+15550001234",
     }
 
     async with httpx.AsyncClient(

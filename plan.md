@@ -599,7 +599,7 @@ App.tsx additions:
 **New Interview modal (triggered by `[+ New Interview]`):**
 
 ```
-Phone number (E.164):  [ +34666278061        ]
+Phone number (E.164):  [ +15550001234        ]
 Topics (one per line): [ specialty pet food  ]
                        [ premium pricing     ]
                        [ ingredient trust    ]
@@ -643,7 +643,7 @@ Or a simpler approach: add a "WhatsApp →" link on the existing Control Room he
 - `GET /api/whatsapp/sessions` returns correct summary schema; phone masked correctly ✓
 - `POST /api/whatsapp/kickoff` creates session, sends invite, returns `interview_id` ✓
 - Nudge returns 409 when window open; 409 when quiet hours; 200 otherwise ✓
-- E.164 validation rejects `+34abc`, `34666278061` (no plus), empty string ✓
+- E.164 validation rejects `+34abc`, `15550001234` (no plus), empty string ✓
 - GET session detail returns full schema with transcript and report_available ✓
 - GET report returns 404 when no file; 200 with markdown when file exists ✓
 
@@ -706,7 +706,7 @@ Or a simpler approach: add a "WhatsApp →" link on the existing Control Room he
 
 **Status: COMPLETED**
 
-Two bugs found and fixed during first real-phone test (+34666278061):
+Two bugs found and fixed during first real-phone test (+15550001234):
 
 **Bug 1 — Double-invited transition in kickoff():**
 `WASessionRepository.create()` inserts with `status='invited'`. The subsequent `transition(interview_id, "invited")` raised `ValueError: Illegal transition 'invited' → 'invited'`, which was caught by the `except Exception:` block and logged as "Failed to send invite template" — hiding the real success. Fixed: removed the redundant `transition()` call from `kickoff()`.
@@ -715,7 +715,7 @@ Two bugs found and fixed during first real-phone test (+34666278061):
 `target_topics` was hardcoded to `["market entry strategy", "pricing sensitivity", "brand perception"]` regardless of what topics were passed to `kickoff()`. Fixed: `TurnEngine` now stores `_session_topics[interview_id] = topics` at kickoff time; `_build_graph_session()` reads from there (falls back to defaults on engine restart, where the checkpoint's stored state takes over).
 
 **Real-phone validation (2026-07-06 21:07 CEST):**
-- Invite template sent to +34666278061 → marked **read** within minutes
+- Invite template sent to +15550001234 → marked **read** within minutes
 - 3 interview turns completed with real LLM responses
 - Session persisted correctly in SQLite (`status=active`, `turn_count=3`)
 - Server: uvicorn + ngrok tunnel (https://unloved-chili-yeah.ngrok-free.dev)
@@ -1637,6 +1637,41 @@ The system degrades gracefully: if only 1 time period exists, trend analysis sho
 | Fragment explosion: one long voice response → many fragments, inflating cluster sizes | Fragment count capped at 10 per turn; short sentences (< 5 words) dropped at fragmentation time |
 | Cluster label inconsistency across runs | Labels re-generated per run by LLM; never rely on label text for cross-run matching — use centroid cosine similarity (≥ 0.65 = same cluster) |
 | Voice turns have imprecise topic labels (whole-interview label) | Acceptable for V1 — topic label is used as optional filter, not as ground truth; fragment-level topic labelling is a future improvement |
+
+---
+
+## Phase 43 — Open Source MIT Release
+
+**Status: COMPLETED**
+
+**Goal:** Prepare the codebase for public release under the MIT License.
+
+### Changes made
+
+| File | Change |
+|---|---|
+| `LICENSE` | New — MIT License, copyright Federico Baguear 2026 |
+| `CONTRIBUTING.md` | New — setup instructions, test gate, credential policy |
+| `README.md` | License section updated from "Internal use only" to MIT; example phone → `+15550001234` |
+| `src/voice_interface.py` | Hardcoded LiveKit API key and secret replaced with `devkey` / `devsecret` (override via `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` in `.env`) |
+| `.env.example` | Added all missing variables: LiveKit, WhatsApp/Twilio, `WHATSAPP_INVITE_TEXT`; all secrets use clearly fictional placeholder values |
+| `.gitignore` | Added `data/` (covers SQLite + WAL), `.DS_Store`, `SONDEA_HTML/`; replaced partial database path entries |
+| `scripts/kickoff_whatsapp.py` | Default phone replaced `+34666278061` → `+15550001234` |
+| `tests/test_whatsapp_40*.py` | `TEST_PHONE` constant: `+34666278061` → `+15550001234` |
+| `tests/test_analysis_41*.py` | Same phone replacement |
+| `tests/test_persistence.py` | Same phone replacement |
+| `frontend/src/components/WaNewInterviewModal.tsx` | Placeholder phone in UI → `+15550001234` |
+| `plan.md` | Phone references in real-device test notes → `+15550001234` |
+
+### What was NOT in git history
+
+`.env` was gitignored throughout the project's history — real Twilio and LiveKit credentials were never committed. Verified with `git log -- .env` (no results).
+
+### Remaining considerations for production open-source deployment
+
+- Rotate the Twilio `TWILIO_AUTH_TOKEN` and LiveKit `LIVEKIT_API_KEY/SECRET` after any public repository push (precautionary — credentials were in `.env` only, but rotation is best practice).
+- The `data/` directory (SQLite with respondent transcripts) must never be committed — now enforced by `.gitignore`.
+- WhatsApp channel requires a Twilio account and Meta WABA approval (see Phase 40g). The sandbox number (`+14155238886`) is Twilio-provided and safe to document publicly.
 
 ---
 

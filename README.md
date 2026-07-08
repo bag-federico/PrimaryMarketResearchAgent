@@ -215,7 +215,7 @@ uvicorn src.api.server:create_app --factory --host 0.0.0.0 --port 8000 --reload
 cd frontend && npm run dev
 
 # 4. WhatsApp: run kickoff for a respondent
-python3 scripts/kickoff_whatsapp.py +34666278061
+python3 scripts/kickoff_whatsapp.py +15550001234
 
 # Run tests
 python3 -m pytest tests/ --timeout=120 -q
@@ -255,4 +255,4 @@ Full technical detail: [plan.md](plan.md) · LangGraph internals: [docs/langgrap
 
 ## License
 
-Internal use only.
+MIT © Federico Baguear 2026. See [LICENSE](LICENSE).

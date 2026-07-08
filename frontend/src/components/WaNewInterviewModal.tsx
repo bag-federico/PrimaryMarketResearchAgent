@@ -31,7 +31,7 @@ function WaNewInterviewModal({ onClose, onCreated }: WaNewInterviewModalProps) {
       .filter(Boolean)
 
     if (!phone.match(/^\+\d{7,15}$/)) {
-      setError('Phone must be E.164 format: +<country_code><number>, e.g. +34666278061')
+      setError('Phone must be E.164 format: +<country_code><number>, e.g. +15550001234')
       return
     }
     if (topics.length === 0) {
@@ -101,7 +101,7 @@ function WaNewInterviewModal({ onClose, onCreated }: WaNewInterviewModalProps) {
               type="tel"
               value={phone}
               onChange={(e) => setPhone(e.target.value)}
-              placeholder="+34666278061"
+              placeholder="+15550001234"
               style={inputStyle}
               autoFocus
             />

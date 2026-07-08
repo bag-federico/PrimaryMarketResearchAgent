@@ -46,7 +46,7 @@ from src.api.whatsapp_routes import _mask_phone
 TEST_ACCOUNT_SID = "ACtest00000000000000000000000000"
 TEST_AUTH_TOKEN = "aaaabbbbccccddddeeeeffffaaaabbbb"
 TEST_FROM = "whatsapp:+14155238886"
-TEST_PHONE = "+34666278061"
+TEST_PHONE = "+15550001234"
 TEST_PHONE2 = "+12125550100"
 
 
@@ -129,7 +129,7 @@ async def active_session(db_path, invited_session):
 # ---------------------------------------------------------------------------
 
 def test_phone_masking():
-    assert _mask_phone("+34666278061") == "+34···061"
+    assert _mask_phone("+15550001234") == "+34···061"
 
 
 def test_phone_masking_us():
@@ -246,7 +246,7 @@ async def test_kickoff_invalid_phone_no_plus(db_path):
         with patch.dict(os.environ, env, clear=False):
             resp = await client.post(
                 "/api/whatsapp/kickoff",
-                json={"phone": "34666278061", "topics": ["brand"]},
+                json={"phone": "15550001234", "topics": ["brand"]},
             )
     assert resp.status_code == 422
 

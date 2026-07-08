@@ -1336,8 +1336,8 @@ _livekit_server_proc: Any = None  # keep reference to prevent GC from killing th
 
 # Defaults — overwritten by get_voice_interface_info() after dotenv load
 _DEFAULT_LIVEKIT_URL = "ws://127.0.0.1:7880"
-_DEFAULT_LIVEKIT_API_KEY = "kWXH9SaJuQ1AF0NgOZmOSXNPDx61XQ7J67rFjl52yg8"
-_DEFAULT_LIVEKIT_API_SECRET = "kJ94GktZa9JQCxEC0WLYawMgQpirWwyUelAeK9d5Cw6LfBJcIgljGbyFuGTHQODH"
+_DEFAULT_LIVEKIT_API_KEY = "devkey"
+_DEFAULT_LIVEKIT_API_SECRET = "devsecret"
 _DEFAULT_LIVEKIT_BIN = "/opt/homebrew/bin/livekit-server"
 
 

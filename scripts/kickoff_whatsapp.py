@@ -2,8 +2,8 @@
 Kickoff a WhatsApp interview for a respondent.
 
 Usage:
-    python3 scripts/kickoff_whatsapp.py +34666278061
-    python3 scripts/kickoff_whatsapp.py +34666278061 --force   # replace existing session
+    python3 scripts/kickoff_whatsapp.py +15550001234
+    python3 scripts/kickoff_whatsapp.py +15550001234 --force   # replace existing session
 
 --force expires any existing active session and starts fresh.
 Without --force, an error is shown if the phone already has an active session.
@@ -57,7 +57,7 @@ if __name__ == "__main__":
     force = "--force" in args
     args = [a for a in args if a != "--force"]
 
-    phone = args[0] if args else "+34666278061"
+    phone = args[0] if args else "+15550001234"
     topics = [
         "specialty pet food brand perception",
         "premium pricing willingness",

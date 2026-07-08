@@ -156,7 +156,7 @@ async def test_registry_one_active_per_phone(tmp_path):
 
     db = str(tmp_path / "wa.sqlite")
     async with await WASessionRepository.open(db) as repo:
-        phone = "+34666278061"
+        phone = "+15550001234"
         iid_1 = str(uuid.uuid4())
         iid_2 = str(uuid.uuid4())
         iid_3 = str(uuid.uuid4())

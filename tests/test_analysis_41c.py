@@ -26,7 +26,7 @@ from src.channels.whatsapp.db import WADatabase
 from src.persistence.wa_sessions import WASessionRepository
 from src.persistence.interviews import InterviewRepository
 
-TEST_PHONE = "+34666278061"
+TEST_PHONE = "+15550001234"
 
 
 def _cfg() -> WhatsAppConfig:
@@ -65,7 +65,7 @@ async def repos(db_path):
 # ---------------------------------------------------------------------------
 
 def test_mask_phone_ref():
-    assert _mask_phone_ref("+34666278061") == "+34···061"
+    assert _mask_phone_ref("+15550001234") == "+34···061"
     assert _mask_phone_ref("+1") == "+1"  # too short — unchanged
 
 

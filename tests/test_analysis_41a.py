@@ -276,7 +276,7 @@ async def test_migrate_backfill_wa_sessions(tmp_path):
     async with await WASessionRepository.open(db_path) as sess_repo:
         iid1 = f"wa_{uuid.uuid4().hex[:12]}"
         iid2 = f"wa_{uuid.uuid4().hex[:12]}"
-        await sess_repo.create("+34666278061", iid1, max_turns=8)
+        await sess_repo.create("+15550001234", iid1, max_turns=8)
         await sess_repo.create("+12125550100", iid2, max_turns=10)
         await sess_repo.transition(iid1, "active")
         await sess_repo.transition(iid1, "completed")
