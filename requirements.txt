@@ -16,9 +16,9 @@ livekit-plugins-silero>=1.0.0
 numpy>=1.24.0
 soundfile>=0.12.0
 
-# Optional: semantic topic matching fallback (Phase 33)
-# Installed via: pip install sentence-transformers
-# Gracefully degrades to keyword matching if not available
+# Semantic embeddings + clustering (Phase 41d/42a)
+sentence-transformers>=3.0.0
+scikit-learn>=1.4.0
 
 # Web backend & transport layer (Phase 35a)
 fastapi>=0.115.0
