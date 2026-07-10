@@ -85,6 +85,17 @@ def create_api_app() -> FastAPI:
         get_sweeper().start()
         from src.analysis.embedder import get_embedding_worker
         get_embedding_worker().start()
+        # Phase 45: preload emotion model in background so first interview turn is fast
+        import asyncio as _asyncio
+        async def _preload_emotion():
+            try:
+                await _asyncio.to_thread(
+                    __import__("src.analysis.voice_features", fromlist=["_load_emotion_model"])._load_emotion_model
+                )
+                logger.info("audEERING emotion model preloaded at startup.")
+            except Exception as _e:
+                logger.warning("Emotion model preload failed (non-fatal): %s", _e)
+        _asyncio.create_task(_preload_emotion())
         # Auto-backfill existing sessions + reports into the interviews table
         try:
             from scripts.migrate_41a import run as migrate_run

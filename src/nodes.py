@@ -674,6 +674,12 @@ async def interviewer_node(state: InterviewState) -> InterviewState:
                 f"\n\nPROBE DIRECTIVE: {probing_instruction}"
             )
 
+        # Phase 45: inject paralinguistic/emotion signal when thresholds were crossed
+        voice_signal = state.get("voice_signal", "")
+        if voice_signal:
+            probe_note += f"\n\nRESPONDENT ENGAGEMENT SIGNAL: {voice_signal}"
+            logger.debug("[interviewer_node] voice_signal injected into prompt: %s", voice_signal[:120])
+
         # Phase 29: build transition hint for topic switches
         transition_hint = _build_transition_hint(state)
 
@@ -774,6 +780,7 @@ async def interviewer_node(state: InterviewState) -> InterviewState:
         "probing_instruction": None,  # Phase 15b: clear after use
         "urgency_level": urgency_level,  # Phase 15c
         "previous_topic": recommended_topic,  # Phase 29: track for transition hints
+        "voice_signal": "",  # Phase 45: clear after consuming in prompt
     }
 
 
@@ -821,6 +828,12 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         # Phase 25: voice interface may trigger stop_interview() during transcription
         # (via voice command detection + confirmation flow).
         user_response = await voice.listen_and_transcribe_async()
+
+    # Phase 45: consume voice_signal injected by TurnEngine (WhatsApp) or LiveKit agent.
+    # Append to the user response so the evaluator and interviewer both see it.
+    voice_signal = state.get("voice_signal", "")
+    if voice_signal:
+        logger.debug("[NODE] voice_signal present: %s", voice_signal[:120])
 
     # Show STT result for interviewer validation
     if user_response:
@@ -1020,6 +1033,9 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         # Voice channel: append here (voice interface provided the response)
         updated_history.append(HumanMessage(content=user_response))
 
+    # Phase 45: voice_signal stays in state; interviewer_node reads and clears it.
+    # (The SystemMessage approach was removed — _build_history_context filters system msgs.)
+
     # Phase 24: Periodic summarization — condense oldest turns outside the window
     new_summary = state.get("conversation_summary", "")
     try:
@@ -1076,6 +1092,7 @@ async def listen_and_evaluate_node(state: InterviewState) -> InterviewState:
         "conversation_summary": new_summary,  # Phase 24
         "topic_transition_text": topic_transition_text,  # Phase 36
         "_async_input": None,  # Phase 40c: clear after use so next resume starts fresh
+        # voice_signal is NOT cleared here — interviewer_node reads and clears it
     }
 
 

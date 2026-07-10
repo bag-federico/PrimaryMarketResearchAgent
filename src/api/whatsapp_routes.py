@@ -152,6 +152,16 @@ async def _get_topic_coverage(interview_id: str) -> dict[str, str]:
 
 
 async def _get_transcript(interview_id: str) -> list[dict[str, Any]]:
+    """Return interview transcript from the LangGraph checkpoint, enriched with
+    voice/emotion metadata from interview_turns where available.
+
+    The checkpoint is the authoritative source for all messages (it always has the
+    complete history). The DB enriches respondent turns with voice_meta fields.
+    """
+    now = time.time()
+    result: list[dict[str, Any]] = []
+
+    # --- Primary: LangGraph checkpoint (complete history) ---
     try:
         from src.persistence.checkpointer import get_async_checkpointer
         checkpointer = await get_async_checkpointer()
@@ -159,17 +169,71 @@ async def _get_transcript(interview_id: str) -> list[dict[str, Any]]:
         checkpoint = await checkpointer.aget(cfg)
         if checkpoint and checkpoint.get("channel_values"):
             messages = checkpoint["channel_values"].get("conversation_history", [])
-            result = []
-            now = time.time()
             for msg in messages[-20:]:
                 cls_name = type(msg).__name__
                 msg_type = "human" if "Human" in cls_name else "ai"
                 content = getattr(msg, "content", str(msg))
                 result.append({"type": msg_type, "content": content, "timestamp": now})
-            return result
     except Exception:
         pass
-    return []
+
+    # --- Enrich respondent turns with voice metadata from interview_turns ---
+    if result:
+        try:
+            db_path = os.environ.get("CHECKPOINT_DB_PATH", "./data/checkpoints.sqlite")
+            from src.persistence.interviews import InterviewRepository
+            async with await InterviewRepository.open(db_path) as repo:
+                rows = await repo.get_turns_with_metadata(interview_id)
+            # Build content → voice_meta lookup
+            meta_by_content: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                if row.get("role") != "respondent":
+                    continue
+                content = row.get("content") or ""
+                if not content:
+                    continue
+                new_vm = {
+                    "acoustic_valence":         row.get("acoustic_valence"),
+                    "acoustic_arousal":         row.get("acoustic_arousal"),
+                    "text_valence":             row.get("text_valence"),
+                    "text_acoustic_divergence": row.get("text_acoustic_divergence"),
+                    "sme_review_flag":          bool(row.get("sme_review_flag", 0)),
+                    "sme_flag_reason":          row.get("sme_flag_reason"),
+                    "hesitation_count":         row.get("hesitation_count") or 0,
+                    "message_word_count":       row.get("message_word_count") or 0,
+                    "speaking_rate_wpm":        row.get("speaking_rate_wpm"),
+                    "pause_before_ms":          row.get("pause_before_ms"),
+                    "response_latency_ms":      row.get("response_latency_ms"),
+                    "energy_rms":               row.get("energy_rms"),
+                }
+                # When the same content appears in multiple DB rows (e.g. a voice-note
+                # transcript also inserted by the migration as a plain-text row),
+                # prefer the richest row: acoustic data > text-only > null.
+                existing = meta_by_content.get(content)
+                if existing is None:
+                    meta_by_content[content] = new_vm
+                else:
+                    existing_has_acoustic = existing.get("acoustic_valence") is not None
+                    new_has_acoustic = row.get("acoustic_valence") is not None
+                    new_has_any = (
+                        row.get("text_valence") is not None
+                        or new_has_acoustic
+                        or (row.get("message_word_count") or 0) > 0
+                    )
+                    # Only overwrite if new row has acoustic data (richest) and
+                    # existing does not, or if new has any data and existing has none.
+                    if (new_has_acoustic and not existing_has_acoustic) or (
+                        new_has_any and not existing_has_acoustic and existing.get("text_valence") is None
+                    ):
+                        meta_by_content[content] = new_vm
+            # Attach to matching human turns
+            for item in result:
+                if item["type"] == "human" and item["content"] in meta_by_content:
+                    item["voice_meta"] = meta_by_content[item["content"]]
+        except Exception:
+            pass
+
+    return result
 
 
 # ---------------------------------------------------------------------------

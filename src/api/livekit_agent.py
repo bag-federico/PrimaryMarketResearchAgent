@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import math
 import os
 import tempfile
 import wave
@@ -284,6 +285,17 @@ async def transcribe_audio(audio_bytes: bytes) -> str:
 # ---------------------------------------------------------------------------
 # TTS synthesis
 # ---------------------------------------------------------------------------
+
+def _pcm16_to_wav(pcm16_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    """Wrap raw int16 PCM bytes (no header) in a WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16_bytes)
+    return buf.getvalue()
+
 
 def _pcm_f32_to_wav(audio_f32: np.ndarray, sample_rate: int) -> bytes:
     """Wrap a float32 audio array in a WAV container as int16."""
@@ -649,9 +661,21 @@ class LiveKitInterviewAgent:
                     if item is None:  # sentinel — stop writer
                         break
                     try:
-                        await repo.record_turn(**item)
+                        if item.get("__voice_meta__"):
+                            # Phase 45: resolve turn_id by turn_number then write metadata
+                            turn_number = item["turn_number"]
+                            meta = item["meta"]
+                            async with repo._conn.execute(
+                                "SELECT id FROM interview_turns WHERE interview_id=? AND turn_number=? AND role='respondent'",
+                                (self._interview_id, turn_number),
+                            ) as cur:
+                                row = await cur.fetchone()
+                            if row:
+                                await repo.update_turn_voice_metadata(row[0], meta)
+                        else:
+                            await repo.record_turn(**item)
                     except Exception as e:
-                        logger.debug("DB write turn failed (non-fatal): %s", e)
+                        logger.debug("DB write failed (non-fatal): %s", e)
                     self._db_queue.task_done()
         except Exception as e:
             logger.debug("DB writer task error (non-fatal): %s", e)
@@ -717,8 +741,11 @@ class LiveKitInterviewAgent:
         # Track state across turns
         turn_count = 0
         max_turns = int(os.environ.get("MAX_INTERVIEW_TURNS", "100"))
+        min_turns_before_end = int(os.environ.get("MIN_TURNS_BEFORE_END", "3"))
         conversation_history: list[dict] = []
         topic_coverage: dict[str, str] = {t: "unaddressed" for t in self._topics}
+        topic_turn_counts: dict[str, int] = {t: 0 for t in self._topics}
+        topic_confidence: dict[str, float] = {t: 0.0 for t in self._topics}
         current_topic: str | None = None
         urgency_level: str = "normal"
         completeness_score: float = 0.0
@@ -818,8 +845,8 @@ class LiveKitInterviewAgent:
             "last_interviewer_utterance": greeting[:200],
             "previous_topic": None,
             "topic_transition_text": None,
-            "topic_confidence": {t: 50 for t in self._topics},
-            "topic_turn_counts": {},
+            "topic_confidence": dict(topic_confidence),
+            "topic_turn_counts": dict(topic_turn_counts),
             "conversation_history": [
                 {"type": "ai", "content": greeting[:500]}
             ],
@@ -866,11 +893,88 @@ class LiveKitInterviewAgent:
 
             logger.info("[Respondent] Turn %d: '%s'", turn_count, transcript[:200])
 
-            # Add to conversation history
-            conversation_history.append({"type": "human", "content": transcript})
-            self._db_enqueue_turn(turn_count * 2 - 1, "respondent", transcript, current_topic)
+            # --- Phase 45: paralinguistic + emotion analysis ---
+            # utterance_audio is raw int16 PCM from the VAD — must be wrapped in
+            # a WAV container before passing to analyse_voice (which calls wave.open).
+            voice_signal = ""
+            voice_meta = None
+            try:
+                from src.analysis.voice_features import analyse_voice, build_voice_signal_text
+                wav_for_analysis = _pcm16_to_wav(utterance_audio, sample_rate=16000)
+                voice_meta = await asyncio.to_thread(
+                    analyse_voice,
+                    wav_for_analysis,
+                    transcript,
+                    None,   # pause_before_ms: VAD gap tracking is a future improvement
+                )
+                voice_signal = build_voice_signal_text(voice_meta)
+                if voice_signal:
+                    logger.info("[voice-signal] %s", voice_signal[:200])
+            except Exception as _vex:
+                logger.warning("Voice analysis failed (non-fatal): %s", _vex)
 
-            # --- Determine topic ---
+            # Build human_entry NOW (with voice_meta) so it's ready for all exit paths
+            human_entry: dict = {"type": "human", "content": transcript}
+            if voice_meta is not None:
+                human_entry["voice_meta"] = {
+                    "acoustic_valence":         voice_meta.acoustic_valence,
+                    "acoustic_arousal":         voice_meta.acoustic_arousal,
+                    "text_valence":             voice_meta.text_valence,
+                    "text_acoustic_divergence": voice_meta.text_acoustic_divergence,
+                    "sme_review_flag":          voice_meta.sme_review_flag,
+                    "sme_flag_reason":          voice_meta.sme_flag_reason,
+                    "hesitation_count":         voice_meta.hesitation_count,
+                    "message_word_count":       voice_meta.message_word_count,
+                    "speaking_rate_wpm":        voice_meta.speaking_rate_wpm,
+                    "pause_before_ms":          voice_meta.pause_before_ms,
+                    "response_latency_ms":      voice_meta.response_latency_ms,
+                    "energy_rms":               voice_meta.energy_rms,
+                }
+
+            # --- Phase 44 fix: evaluate BEFORE generating the next question ---
+            # current_topic is the topic we were asking about in the previous turn.
+            # On turn 1, current_topic is None (greeting had no topic) — skip evaluation.
+            if current_topic is not None:
+                coverage_update, completeness_score, last_confidence = await self._evaluate_response(
+                    topic=current_topic,
+                    response=transcript,
+                    coverage=topic_coverage,
+                    completeness_score=completeness_score,
+                )
+                topic_coverage.update(coverage_update)
+
+                # Track per-topic turn counts and confidence
+                topic_turn_counts[current_topic] = topic_turn_counts.get(current_topic, 0) + 1
+                if last_confidence > 0:
+                    topic_confidence[current_topic] = last_confidence
+
+                # End interview when coverage is sufficient (mirrors route_graph thresholds)
+                all_covered = all(s == "fully_covered" for s in topic_coverage.values())
+                addressed = sum(1 for s in topic_coverage.values() if s != "unaddressed")
+                threshold = math.ceil(len(topic_coverage) * 3 / 4)
+                has_minimum = len(topic_coverage) > 0 and addressed >= threshold
+                if (all_covered or has_minimum) and turn_count >= min_turns_before_end:
+                    logger.info(
+                        "Coverage complete (all_covered=%s, has_minimum=%s) after %d turns — ending interview",
+                        all_covered, has_minimum, turn_count,
+                    )
+                    conversation_history.append(human_entry)
+                    self._db_enqueue_turn(turn_count * 2 - 1, "respondent", transcript, current_topic)
+                    break
+
+            # Add respondent turn to history and DB (voice_meta already in human_entry)
+            conversation_history.append(human_entry)
+            respondent_turn_number = turn_count * 2 - 1
+            self._db_enqueue_turn(respondent_turn_number, "respondent", transcript, current_topic)
+            # Enqueue voice metadata write (best-effort; non-blocking)
+            if voice_meta is not None:
+                self._db_queue.put_nowait({
+                    "__voice_meta__": True,
+                    "turn_number": respondent_turn_number,
+                    "meta": voice_meta,
+                })
+
+            # --- Select next topic (now uses freshly updated coverage) ---
             current_topic = self._select_topic(topic_coverage, current_topic)
 
             # --- Generate interviewer utterance ---
@@ -883,6 +987,7 @@ class LiveKitInterviewAgent:
                 elapsed_mins=elapsed_mins,
                 urgency_level=urgency_level,
                 completeness_score=completeness_score,
+                voice_signal=voice_signal,
             )
 
             if not utterance:
@@ -904,19 +1009,10 @@ class LiveKitInterviewAgent:
             conversation_history.append({"type": "ai", "content": utterance})
             self._db_enqueue_turn(turn_count * 2, "interviewer", utterance, current_topic)
 
-            # --- Evaluate response & update coverage ---
-            coverage_update, completeness_score = await self._evaluate_response(
-                topic=current_topic,
-                response=transcript,
-                coverage=topic_coverage,
-                completeness_score=completeness_score,
-            )
-            topic_coverage.update(coverage_update)
-
             # --- Update urgency ---
             urgency_level = self._compute_urgency(elapsed_mins, self._time_mins, topic_coverage)
 
-            # --- Push state to researcher WebSocket ---
+            # --- Push state to researcher WebSocket (Bug 3 fix: live dicts) ---
             snapshot = {
                 "topic_coverage": topic_coverage,
                 "urgency_level": urgency_level,
@@ -929,10 +1025,14 @@ class LiveKitInterviewAgent:
                 "last_interviewer_utterance": utterance[:200],
                 "previous_topic": None,
                 "topic_transition_text": "",
-                "topic_confidence": {t: 50 for t in self._topics},
-                "topic_turn_counts": {},
+                "topic_confidence": dict(topic_confidence),
+                "topic_turn_counts": dict(topic_turn_counts),
                 "conversation_history": [
-                    {"type": msg["type"], "content": msg["content"][:500]}
+                    {
+                        "type": msg["type"],
+                        "content": msg["content"][:500],
+                        **({"voice_meta": msg["voice_meta"]} if msg.get("voice_meta") else {}),
+                    }
                     for msg in conversation_history[-50:]
                 ],
                 "time_allocated_mins": self._time_mins,
@@ -979,6 +1079,7 @@ class LiveKitInterviewAgent:
         elapsed_mins: float,
         urgency_level: str,
         completeness_score: float,
+        voice_signal: str = "",
     ) -> str:
         """Generate the next interviewer utterance using the LangGraph prompt system."""
         from src.prompts import get_interviewer_prompt
@@ -997,6 +1098,9 @@ class LiveKitInterviewAgent:
         elif urgency_level == "caution":
             urgency_instruction = ("\n\nYou are approaching your time limit. "
                                    "Prioritize topics that are not yet covered.")
+
+        if voice_signal:
+            urgency_instruction += f"\n\n{voice_signal}"
 
         prompt = get_interviewer_prompt(
             topics=topics,
@@ -1031,9 +1135,14 @@ class LiveKitInterviewAgent:
         response: str,
         coverage: dict[str, str],
         completeness_score: float,
-    ) -> tuple[dict[str, str], float]:
-        """Evaluate the respondent's answer and update topic coverage."""
+    ) -> tuple[dict[str, str], float, float]:
+        """Evaluate the respondent's answer and update topic coverage.
+
+        Returns (coverage_updates, completeness_score, confidence_0_to_100).
+        confidence is 0.0 when the LLM is unavailable or parsing fails.
+        """
         coverage_updates: dict[str, str] = {}
+        last_confidence: float = 0.0
 
         try:
             from langchain_openai import ChatOpenAI
@@ -1079,12 +1188,13 @@ Response: {response}
             parsed = parser.parse(result.content)
 
             coverage_updates[parsed["topic"]] = parsed["coverage_status"]
-            completeness_score = min(100.0, max(0.0, parsed.get("confidence", completeness_score)))
+            last_confidence = float(min(100.0, max(0.0, parsed.get("confidence", 0.0))))
+            completeness_score = last_confidence
 
         except Exception as e:
             logger.debug("LLM evaluation failed, falling back: %s", e)
 
-        return coverage_updates, completeness_score
+        return coverage_updates, completeness_score, last_confidence
 
     def _compute_urgency(self, elapsed: float, allocated: float, coverage: dict[str, str]) -> str:
         """Compute urgency level based on time remaining and coverage."""
@@ -1148,7 +1258,11 @@ Response: {response}
             "topic_confidence": {},
             "topic_turn_counts": {},
             "conversation_history": [
-                {"type": msg["type"], "content": msg["content"][:500]}
+                {
+                    "type": msg["type"],
+                    "content": msg["content"][:500],
+                    **({"voice_meta": msg["voice_meta"]} if msg.get("voice_meta") else {}),
+                }
                 for msg in history[-50:]
             ],
             "time_allocated_mins": self._time_mins,

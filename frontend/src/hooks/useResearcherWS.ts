@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import type { InterviewStateSnapshot, ConversationMessage } from '@/types/interview'
+import type { InterviewStateSnapshot, ConversationMessage, VoiceMeta } from '@/types/interview'
 
 type ServerMessageType =
   | { type: 'initial'; interview_id: string; timestamp: number }
@@ -12,11 +12,13 @@ function parseMessage(msg: string): ConversationMessage | null {
     const parsed = JSON.parse(msg)
     const role = parsed.type || parsed.role
     if (role === 'human' || role === 'ai' || role === 'HumanMessage' || role === 'AIMessage') {
-      return {
+      const out: ConversationMessage = {
         type: role === 'ai' || role === 'AIMessage' ? 'ai' : 'human',
         content: typeof parsed.content === 'string' ? parsed.content : String(parsed.content),
         timestamp: parsed.timestamp || Date.now() / 1000,
       }
+      if (parsed.voice_meta) out.voice_meta = parsed.voice_meta as VoiceMeta
+      return out
     }
   } catch {
     // Not a message object

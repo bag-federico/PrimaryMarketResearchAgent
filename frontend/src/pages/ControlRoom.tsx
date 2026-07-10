@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 import useResearcherWS from '@/hooks/useResearcherWS'
 import TopicCoverageMap from '@/components/TopicCoverageMap'
@@ -9,6 +9,7 @@ import InterviewControls from '@/components/InterviewControls'
 import InterviewList from '@/components/InterviewList'
 import ConnectionStatus from '@/components/ConnectionStatus'
 import ResearcherNav from '@/components/ResearcherNav'
+import type { ConversationMessage, VoiceMeta } from '@/types/interview'
 
 interface ControlRoomProps {
   interviewId: string
@@ -27,6 +28,85 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
 
   const navigateRef = useRef(navigate)
   navigateRef.current = navigate
+
+  // Turn-level voice/text metadata and DB-derived transcript, loaded from DB
+  const [turnMeta, setTurnMeta] = useState<Record<string, VoiceMeta>>({})
+  const [dbMessages, setDbMessages] = useState<ConversationMessage[]>([])
+
+  const loadDbTurns = useCallback(() => {
+    if (!activeInterviewId) return
+    fetch(`/api/analysis/turns/${activeInterviewId}`)
+      .then((r) => r.ok ? r.json() : [])
+      .catch(() => [])
+      .then((turns: Array<{
+        turn_number: number | null; role: string; content: string;
+        text_valence: number | null; acoustic_valence: number | null;
+        acoustic_arousal: number | null; text_acoustic_divergence: number | null;
+        sme_review_flag: number | null; sme_flag_reason: string | null;
+        hesitation_count: number | null; message_word_count: number | null;
+        speaking_rate_wpm: number | null; pause_before_ms: number | null;
+        response_latency_ms: number | null; energy_rms: number | null;
+      }>) => {
+        // Build content→meta index for enriching WS messages
+        const meta: Record<string, VoiceMeta> = {}
+        for (const t of turns) {
+          if (t.role !== 'respondent') continue
+          if (t.text_valence === null && t.hesitation_count === null && t.message_word_count === null) continue
+          meta[t.content] = {
+            acoustic_valence: t.acoustic_valence,
+            acoustic_arousal: t.acoustic_arousal,
+            text_valence: t.text_valence,
+            text_acoustic_divergence: t.text_acoustic_divergence,
+            sme_review_flag: Boolean(t.sme_review_flag),
+            sme_flag_reason: t.sme_flag_reason,
+            hesitation_count: t.hesitation_count ?? 0,
+            message_word_count: t.message_word_count ?? 0,
+            speaking_rate_wpm: t.speaking_rate_wpm,
+            pause_before_ms: t.pause_before_ms,
+            response_latency_ms: t.response_latency_ms,
+            energy_rms: t.energy_rms,
+          }
+        }
+        setTurnMeta(meta)
+
+        // Build full DB transcript (sorted by turn_number) — used when wsMessages is
+        // empty (e.g. viewing a completed interview without an active WS connection)
+        if (turns.length > 0) {
+          const sorted = [...turns].sort((a, b) => (a.turn_number ?? 0) - (b.turn_number ?? 0))
+          const built: ConversationMessage[] = sorted.slice(-50).map((t) => {
+            const msgType: 'human' | 'ai' = t.role === 'respondent' ? 'human' : 'ai'
+            const msg: ConversationMessage = {
+              type: msgType,
+              content: t.content,
+              timestamp: Date.now() / 1000,
+            }
+            if (msgType === 'human') {
+              msg.voice_meta = {
+                acoustic_valence: t.acoustic_valence,
+                acoustic_arousal: t.acoustic_arousal,
+                text_valence: t.text_valence,
+                text_acoustic_divergence: t.text_acoustic_divergence,
+                sme_review_flag: Boolean(t.sme_review_flag),
+                sme_flag_reason: t.sme_flag_reason,
+                hesitation_count: t.hesitation_count ?? 0,
+                message_word_count: t.message_word_count ?? 0,
+                speaking_rate_wpm: t.speaking_rate_wpm,
+                pause_before_ms: t.pause_before_ms,
+                response_latency_ms: t.response_latency_ms,
+                energy_rms: t.energy_rms,
+              }
+            }
+            return msg
+          })
+          setDbMessages(built)
+        }
+      })
+  }, [activeInterviewId])
+
+  // Initial load when interview changes
+  useEffect(() => {
+    loadDbTurns()
+  }, [loadDbTurns])
 
   const handleStartInterview = useCallback(async () => {
     setStarting(true)
@@ -58,10 +138,30 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
     }
   }, [activeInterviewId, topicsInput, durationMins])
 
-  const { connected, snapshot, messages, reconnect } = useResearcherWS({
+  const { connected, snapshot, messages: wsMessages, reconnect } = useResearcherWS({
     interviewId: activeInterviewId,
     onStateUpdate: useCallback(() => {}, []),
   })
+
+  // Periodic refresh for live interviews (every 15s) — keeps voice badges up-to-date
+  // as the DB writer flushes metadata from the write-behind queue
+  useEffect(() => {
+    if (stopped) return
+    const timer = setInterval(loadDbTurns, 15_000)
+    return () => clearInterval(timer)
+  }, [stopped, loadDbTurns])
+
+  // Merge real-time WS messages with DB-loaded turn metadata.
+  // Priority: WS messages with embedded voice_meta (live) > DB content-matched meta.
+  // Fallback: when WS is empty (completed interview), use DB-derived transcript directly.
+  const messages: ConversationMessage[] = wsMessages.length > 0
+    ? wsMessages.map((m) => {
+        if (m.type !== 'human') return m
+        if (m.voice_meta) return m  // WS already has it
+        const dbMeta = turnMeta[m.content]
+        return dbMeta ? { ...m, voice_meta: dbMeta } : m
+      })
+    : dbMessages
 
   const handleStop = useCallback(async () => {
     try {
@@ -82,6 +182,8 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
     setActiveInterviewId(id)
     setStopped(false)
     setReportPath(null)
+    setTurnMeta({})
+    setDbMessages([])
   }, [])
 
   const handleViewReport = useCallback(() => {
@@ -316,9 +418,18 @@ function ControlRoom({ interviewId }: ControlRoomProps) {
                   minHeight: 200,
                 }}
               >
-                <div style={{ fontWeight: 600, fontSize: 13, color: '#374151', marginBottom: 10 }}>
+                <div style={{ fontWeight: 600, fontSize: 13, color: '#374151', marginBottom: 6 }}>
                   Live Transcription
                 </div>
+                {messages.length > 0 && (
+                  <div style={{
+                    fontSize: 10, color: '#166534', background: '#f0fdf4',
+                    border: '1px solid #bbf7d0', borderRadius: 5,
+                    padding: '3px 8px', marginBottom: 8,
+                  }}>
+                    🧠 Sentiment, hesitations &amp; acoustic signals scored per turn · injected into follow-up prompts
+                  </div>
+                )}
                 <div style={{ flex: 1, overflow: 'hidden' }}>
                   <TranscriptionFeed messages={messages} />
                 </div>

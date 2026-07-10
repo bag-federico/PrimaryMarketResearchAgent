@@ -1675,6 +1675,227 @@ The system degrades gracefully: if only 1 time period exists, trend analysis sho
 
 ---
 
+## Phase 44 — Interview flow fix: coverage tracking, history-aware questions, interview completion
+
+**Status: COMPLETED — 24/24 tests pass (`tests/test_interview_flow_44.py`)**
+
+### Channel scope
+
+The bugs split by channel. The WhatsApp path goes through `src/nodes.py` via the compiled LangGraph graph (correct evaluator-before-generation order, `route_graph` coverage termination). The LiveKit voice path uses its own custom turn loop with critical omissions.
+
+| Bug | Affects | Root cause location |
+|---|---|---|
+| Evaluator runs after question generation | **LiveKit only** | `src/api/livekit_agent.py` main loop |
+| No coverage-complete termination | **LiveKit only** | `src/api/livekit_agent.py` main loop |
+| Snapshot sends hardcoded coverage metadata | **LiveKit only** | `src/api/livekit_agent.py` broadcast snapshot |
+| `current_topic` missing from graph result | **WhatsApp only** | `src/channels/whatsapp/turn_engine.py` `_advance_graph` |
+| WhatsApp turn persistence stores wrong topic | **WhatsApp only** | `src/channels/whatsapp/turn_engine.py` `_handle_inbound_locked` |
+
+### What was changed
+
+**`src/api/livekit_agent.py`**
+
+- Added `import math`
+- Added `topic_turn_counts` and `topic_confidence` dicts to loop initialization
+- Reordered main turn loop: `_evaluate_response` now runs BEFORE `_select_topic` and `_generate_utterance` (on turn 1, `current_topic` is `None` so evaluation is skipped for the greeting reply)
+- After evaluation, `topic_turn_counts[current_topic] += 1` and `topic_confidence[current_topic]` are updated from the evaluator's returned confidence
+- Added coverage-complete exit condition mirroring `route_graph` (all covered OR 3/4 addressed, guarded by `MIN_TURNS_BEFORE_END`); the final respondent turn is persisted to history/DB before breaking
+- Greeting snapshot uses `{t: 0.0}` / `{}` instead of `{t: 50}` / `{}`
+- Per-turn snapshot uses `dict(topic_confidence)` / `dict(topic_turn_counts)` instead of hardcoded values
+- Extended `_evaluate_response` return to `tuple[dict[str, str], float, float]` — third value is confidence (0.0 on failure)
+
+**`src/channels/whatsapp/turn_engine.py`**
+
+- `_advance_graph` return dict now includes `"current_topic": result.get("current_topic", "")`
+- `_handle_inbound_locked` topic derivation uses `result.get("current_topic") or next(...)` instead of always guessing from coverage
+
+### Test gate (24/24 PASSED — `tests/test_interview_flow_44.py`)
+
+| Class | Tests | What they verify |
+|---|---|---|
+| `TestEvaluatorOrder` | 4 | 3-value return; zero confidence on failure; coverage is updated before topic selection |
+| `TestCoverageTermination` | 6 | Exits on all-covered; exits on 3/4 threshold; does not exit below MIN_TURNS; does not exit with insufficient coverage; single-topic; env-var gate |
+| `TestSnapshotFields` | 5 | topic_turn_counts increments; topic_confidence set from evaluator; snapshot not hardcoded; zero confidence preserved; confidence extracted correctly |
+| `TestNoRepeatedQuestions` | 3 | fully_covered topic never re-selected; unaddressed topics take priority; falls back to partially_covered when all addressed |
+| `TestAdvanceGraphCurrentTopic` | 2 | `_advance_graph` includes `current_topic` key; value matches graph state |
+| `TestPersistTurnsUsesCurrentTopic` | 4 | Prefers current_topic over coverage guess; falls back correctly when empty; None when nothing addressed; documents old bug behavior |
+
+---
+
+## Phase 45 — Paralinguistic analysis + acoustic emotion (both channels)
+
+**Status: COMPLETED — 48/48 tests pass (`tests/test_voice_features_45.py`)**
+
+### Design principle: divergence as triage signal
+
+Acoustic emotion labels are not trusted in isolation. Instead, dimensional emotion (valence/arousal/dominance) is generated as per-turn metadata and compared against text sentiment (VADER). The **text–acoustic divergence** score drives a **SME review flag** — a binary signal that tells researchers which turns warrant human interpretation rather than automated inference. This keeps the pattern consistent with the project's "don't let one signal source drive conclusions unchecked" approach.
+
+Typical flagged patterns:
+- Positive words + negative acoustic tone → possible social-desirability masking
+- Positive words + high vocal arousal → possible stress behind positive framing
+- High divergence (> 0.5) regardless of direction → ambiguous signal requiring review
+
+### Motivation
+
+The current pipeline discards everything except the text of each respondent answer. Both the voice waveform and async response patterns carry signals about engagement and certainty that can sharpen follow-up questions in real time and enrich post-hoc analysis.
+
+The phase covers **three input types** across the two channels:
+
+| Input | Channel | Signals available |
+|---|---|---|
+| Live microphone audio | LiveKit voice | Pitch, energy, speaking rate, VAD-measured pause, voice quality (HNR) |
+| WhatsApp voice note audio | WhatsApp | Same audio signals — OGG already downloaded and converted to WAV for Whisper |
+| WhatsApp text message | WhatsApp | Response latency (async pause), message length, text hesitation markers |
+
+All three types populate the same `interview_turns` columns. Audio columns are `NULL` for text messages; `response_latency_ms` is `NULL` for live voice.
+
+### Open-source toolchain
+
+| Library | What it provides | Why chosen |
+|---|---|---|
+| `librosa` | Pitch via YIN/pYIN, RMS energy | Pure Python, CPU-friendly |
+| `parselmouth` | Praat-quality F0, HNR, jitter, shimmer | Gold standard for speech quality; Python bindings |
+
+No additional audio capture needed. LiveKit provides `utterance_audio` (WAV bytes) at the Whisper call point. WhatsApp's `_transcribe_voice_note` already downloads `audio_bytes` (OGG → WAV) — currently discarded after transcription.
+
+### Paralinguistic features per respondent turn
+
+```python
+@dataclass
+class VoiceMetadata:
+    # Audio — populated for LiveKit voice and WA voice notes; None for WA text
+    pitch_mean_hz: float | None
+    pitch_std_hz: float | None
+    speaking_rate_wpm: float | None
+    energy_rms: float | None
+    voice_quality_hnr: float | None
+    duration_ms: int | None
+    pause_before_ms: int | None        # LiveKit: VAD gap; WA voice note: same; None for WA text
+    # Async timing — WhatsApp text only
+    response_latency_ms: int | None    # ms since last outbound message
+    # Text — all modalities
+    hesitation_count: int              # "um", "uh", "er", "you know", "hmm", "well..."
+    message_word_count: int
+```
+
+### Schema additions (`_ensure_voice_metadata_schema()` in `scripts/migrate_41a.py`)
+
+```sql
+ALTER TABLE interview_turns ADD COLUMN pitch_mean_hz REAL;
+ALTER TABLE interview_turns ADD COLUMN pitch_std_hz REAL;
+ALTER TABLE interview_turns ADD COLUMN speaking_rate_wpm REAL;
+ALTER TABLE interview_turns ADD COLUMN energy_rms REAL;
+ALTER TABLE interview_turns ADD COLUMN voice_quality_hnr REAL;
+ALTER TABLE interview_turns ADD COLUMN duration_ms INTEGER;
+ALTER TABLE interview_turns ADD COLUMN pause_before_ms INTEGER;
+ALTER TABLE interview_turns ADD COLUMN response_latency_ms INTEGER;
+ALTER TABLE interview_turns ADD COLUMN hesitation_count INTEGER;
+ALTER TABLE interview_turns ADD COLUMN message_word_count INTEGER;
+```
+
+### Schema additions (17 new columns, idempotent migration via `InterviewRepository.open()`)
+
+```sql
+-- Acoustic (audio channels): pitch_mean_hz, pitch_std_hz, speaking_rate_wpm,
+--   energy_rms, voice_quality_hnr, duration_ms, pause_before_ms
+-- Timing (WhatsApp text only): response_latency_ms
+-- Text (all modalities): hesitation_count, message_word_count
+-- Dimensional emotion (audio): acoustic_valence, acoustic_arousal, acoustic_dominance
+-- Text sentiment: text_valence
+-- Divergence analysis: text_acoustic_divergence, sme_review_flag, sme_flag_reason
+```
+
+### Architecture by channel
+
+**LiveKit voice**: `analyse_voice(wav_bytes, transcript, pause_before_ms)` in `asyncio.to_thread()` after STT. Runs pitch (librosa YIN), RMS, speaking rate, HNR (parselmouth, gracefully skipped on Python 3.14+), and dimensional emotion (audEERING wav2vec2 if model downloaded). Voice signal injected into `_generate_utterance()` as appended urgency text.
+
+**WhatsApp voice notes**: New `_transcribe_and_analyse_voice_note()` replaces `_transcribe_voice_note()`. Reads the 16kHz WAV bytes before deleting temp files, runs `analyse_voice()` in thread. Metadata stored in `_persist_turns()` via `update_turn_voice_metadata()`.
+
+**WhatsApp text**: `analyse_text_only()` computes `response_latency_ms` (from `session.last_outbound_at`), VADER text valence, hesitation count, word count. `voice_signal` injected into `ainvoke` resume input as `"voice_signal"` key when any signal exceeds its threshold. `interviewer_node` reads it from state, appends as `RESPONDENT ENGAGEMENT SIGNAL: …` in `probe_note`, and clears the field after use. Ordinary neutral messages produce an empty `voice_signal` and inject nothing.
+
+### Divergence + SME flagging
+
+```
+text_acoustic_divergence = |text_valence − acoustic_valence| / 2  ∈ [0, 1]
+
+Flag when divergence > 0.35 AND any pattern:
+  A. text_v > +0.20 AND acoustic_v < −0.10  → "positive text, negative acoustic tone"
+  B. text_v > +0.20 AND arousal > +0.35     → "positive words, high vocal stress"
+  C. divergence > 0.50                       → "high divergence"
+```
+
+### Files built / modified
+
+| File | Change |
+|---|---|
+| `src/analysis/voice_features.py` | New — `VoiceMetadata`, `EmotionScore`, `analyse_voice()`, `analyse_text_only()`, `compute_divergence()`, `should_flag_for_sme()`, `build_voice_signal_text()` |
+| `src/persistence/interviews.py` | 17 new migration columns in `open()`; `update_turn_voice_metadata()`; `get_sme_flagged_turns()` |
+| `src/schema.py` | `voice_signal: str` added to `InterviewState` |
+| `src/nodes.py` | `interviewer_node` reads `voice_signal` from state, appends as `RESPONDENT ENGAGEMENT SIGNAL: …` in `probe_note` (injected into LLM system prompt), clears field in return dict |
+| `src/api/livekit_agent.py` | Call `analyse_voice()` after STT; pass `voice_signal` to `_generate_utterance()`; DB writer handles `__voice_meta__` queue items |
+| `src/channels/whatsapp/turn_engine.py` | `_transcribe_and_analyse_voice_note()`; `analyse_text_only()` for text modality; `voice_signal` in graph resume; `voice_meta` in `_persist_turns()` |
+| `src/api/analysis_routes.py` | `GET /api/analysis/sme-review` endpoint with `interview_ids` filter |
+| `requirements.txt` | `librosa>=0.10.0`, `parselmouth>=0.4.3`, `vaderSentiment>=3.3.2` |
+| `tests/test_voice_features_45.py` | 48 tests — see below |
+
+### Test gate (48/48 PASSED — `tests/test_voice_features_45.py`)
+
+| Class | Tests | What they cover |
+|---|---|---|
+| `TestPitchExtraction` | 2 | F0 mean ≈ 440 Hz for 440 Hz sine; std non-negative |
+| `TestEnergyExtraction` | 2 | RMS near 0 for silence; significant for sine |
+| `TestSpeakingRate` | 3 | WPM from word count + duration; word count stored; duration_ms stored |
+| `TestHesitationCount` | 4 | Common markers; zero for clean text; case insensitive; empty string |
+| `TestDimensionalEmotion` | 3 | [-1,+1] remapping; None when model unavailable; stored in VoiceMetadata |
+| `TestTextSentiment` | 4 | Positive/negative/neutral VADER; None for empty text |
+| `TestDivergenceAndSMEFlag` | 7 | Divergence formula; max 1.0; zero when equal; flag patterns A/B/C; no flag below threshold; stored in metadata |
+| `TestVoiceSignalText` | 8 | Empty for ordinary answer; pause/slow/hesitation/flag/latency/short-reply/negative-valence chips |
+| `TestGracefulDegradation` | 3 | Corrupt WAV nulls audio fields but populates text fields; empty bytes; `analyse_text_only` |
+| `TestDbSchemaAndRoundTrip` | 3 | All 17 columns present + idempotent; update round-trip; `get_sme_flagged_turns` returns flagged only |
+| `TestSchemaVoiceSignalField` | 1 | `voice_signal` in `InterviewState.__annotations__` |
+| `TestLiveKitVoiceSignalInjection` | 2 | `voice_signal` param in `_generate_utterance`; signal appears in LLM prompt |
+| `TestWhatsAppVoiceSignalInjection` | 4 | Signal in resume input when non-empty; absent when empty; `analyse_text_only` for text modality; SME route registered |
+
+### Post-completion bug fixes (2026-07-10 live testing)
+
+Four bugs found and fixed during first real-session tests with voice notes and text messages:
+
+**Bug 1 — `_persist_turns` turn_number collision on process restart:**
+`TurnEngine` is recreated on every webhook call, so `_turn_counters` always reset to `{}`. Every inbound after the first tried `turn_number = 1` → `INSERT OR IGNORE` silently skipped the row → the second respondent's content was never stored → no voice_meta → no badge in the transcript. Fix: `_persist_turns` now queries `MAX(turn_number)` from `interview_turns` at call time and uses `MAX + 1` for the respondent slot, `MAX + 2` for the interviewer slot. Resilient to process restarts.
+
+**Bug 2 — Transcript API did not carry `voice_meta`:**
+`_get_transcript` in `whatsapp_routes.py` returned checkpoint messages without any voice metadata. The frontend `WaSessionDetail` tried content-string matching against a separately fetched `GET /api/analysis/turns/{id}` response — but migration-inserted duplicate rows with null metadata caused the content dict to overwrite the acoustic-rich row. Fix: `_get_transcript` now enriches each respondent message with `voice_meta` from the DB at the API level, preferring the row with acoustic data when duplicates exist for the same content.
+
+**Bug 3 — Old server process held stale code:**
+The backend uvicorn was started without `--reload`, so changes to `_get_transcript` were never loaded. Fix: backend now started with `--reload` (`uvicorn src.api.server:create_app --factory --host 0.0.0.0 --port 8000 --reload`).
+
+**Bug 4 — Pre-Phase-45 turns showed no badge:**
+Turns recorded before Phase 45 was deployed have `text_valence IS NULL`. The existing `POST /api/analysis/backfill-text-meta` endpoint (added in Phase 45) runs VADER + hesitation count for all such turns. Run once after deployment to populate historical sessions.
+
+**Files modified by bug fixes:**
+| File | Change |
+|---|---|
+| `src/channels/whatsapp/turn_engine.py` | `_persist_turns` uses `MAX(turn_number)` from DB; removed `_turn_counters` dict |
+| `src/api/whatsapp_routes.py` | `_get_transcript` enriches checkpoint messages with `voice_meta` from DB; prefers acoustic-rich row when duplicate content exists |
+| `frontend/src/components/WaSessionDetail.tsx` | Uses `m.voice_meta` from transcript API directly; `turnMeta` content-match as fallback only |
+| `frontend/src/pages/ControlRoom.tsx` | DB-derived transcript fallback when `wsMessages` is empty (completed interviews); 15s periodic refresh for live interviews |
+
+### Note on parselmouth (Python 3.14)
+
+`parselmouth` currently fails to import on Python 3.14 due to its `stopit` transitive dependency using the deprecated `pkg_resources`. HNR values are `None` until a compatible build is available. All other features (librosa, VADER, audEERING) work correctly. Graceful degradation is in place.
+
+### Dependencies
+
+```
+librosa>=0.10.0         # pitch, RMS — pure Python + numpy
+parselmouth>=0.4.3      # Praat Python bindings — F0, HNR (Python 3.14 compat pending)
+vaderSentiment>=3.3.2   # text sentiment — no model download, ~250 KB
+# audEERING wav2vec2 model downloaded from HuggingFace on first use (~1.2 GB)
+# transformers + torch already installed as sentence-transformers dependencies
+```
+
+---
+
 ## Known Limitations & Future Work
 
 | Area | Current state | Potential improvement |

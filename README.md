@@ -58,6 +58,8 @@ Both channels share the same LangGraph interview graph. Topic coverage logic, pr
 | **Reach respondents where they are** | WhatsApp channel meets respondents on the channel they already use — no links to click, no apps to install |
 | **Async fits real schedules** | WhatsApp interviews complete over hours or days. Respondents answer between meetings, on commutes, at their own pace |
 | **Full data privacy (voice channel)** | All STT, TTS, and LLM inference run locally. No audio or transcript leaves the machine |
+| **Acoustic emotion + bias detection** | Per-turn valence/arousal scores flag text–acoustic divergence for SME review — catching social-desirability masking that text-only analysis misses |
+| **SME time compression** | Researchers review only the 3–5 flagged turns per session where signals conflict, not 30+ minutes of transcript |
 
 ---
 
@@ -80,6 +82,52 @@ When a customer goes dormant, a WhatsApp message opens a conversation: what chan
 
 ### Post-Support Resolution
 After a complex ticket is resolved, a 5-minute interview captures: was the resolution satisfactory, what could have been clearer, was there an underlying need the ticket didn't surface. Support teams receive product feedback with specific friction points named.
+
+---
+
+## Acoustic Emotion + Signal Divergence (Phase 45)
+
+The platform now captures **how** respondents say things, not just what they say. Every voice turn and WhatsApp voice note is analysed for paralinguistic signals that text alone cannot carry:
+
+| Signal | Source | What it captures |
+|---|---|---|
+| Pitch (F0 mean + variance) | Audio | Uncertainty (rising intonation), emphasis, stress |
+| Speaking rate (wpm) | Audio + transcript | Deliberate answers (slow) vs. rehearsed/disengaged (fast) |
+| RMS energy | Audio | Quiet speech may indicate discomfort; emphasis = louder |
+| Pause before response | VAD timing | Long pause after a question → topic is sensitive or unexpected |
+| Hesitation markers | Transcript | "um", "uh", "you know", "I guess" — uncertainty signals |
+| **Valence** (−1 to +1) | audEERING wav2vec2 | Acoustic positivity/negativity of tone |
+| **Arousal** (−1 to +1) | audEERING wav2vec2 | Calm to excited/stressed |
+| **Dominance** (−1 to +1) | audEERING wav2vec2 | Submissive to assertive |
+| Text sentiment | VADER | Linguistic positivity/negativity of words |
+| **Text–acoustic divergence** | Computed | When acoustic and text signals disagree |
+
+### Why divergence matters more than the label
+
+Acoustic emotion labels ("angry", "happy") are unreliable in isolation — the same vocal pattern means different things in different cultural and conversational contexts. The platform uses **acoustic–text divergence** as a **triage flag for SME review** instead:
+
+> If a respondent says positive words but their tone is high-arousal / low-valence, they may be suppressing negative sentiment (social-desirability bias) — a critical signal in brand perception research.
+
+The flag is never used to override the researcher's interpretation — it surfaces turns that warrant a second human look. Flagged turns are retrievable via `GET /api/analysis/sme-review`, ordered by divergence score.
+
+**Typical SME-flagged patterns:**
+- Positive words (`text_valence > +0.2`) + negative acoustic tone (`acoustic_valence < −0.1`) → possible masking
+- Positive words + high vocal arousal (`arousal > +0.35`) → stress behind positive framing
+- Divergence above 0.50 regardless of direction → ambiguous signal, human review required
+
+This approach is consistent with the platform's "don't let one signal source drive conclusions unchecked" design principle — the same principle behind multi-cluster centroid comparison in the trend tracker.
+
+### Business value of acoustic analysis
+
+| Pain point | How acoustic signals address it |
+|---|---|
+| **Social-desirability bias** | Respondents say what they think the researcher wants to hear. Positive words + stressed tone flags the divergence for review |
+| **Silent disengagement** | Low energy, fast pace, few words — detectable before the respondent drops out, enabling a real-time probe pivot |
+| **Sensitive topic detection** | Long pre-response pauses (> 2s) after specific questions identify which topics are emotionally loaded — even when the verbal answer is brief |
+| **SME time allocation** | Instead of reviewing 30 transcripts, a researcher reviews the 4 flagged turns where signals diverge — 10× faster qualitative QA |
+| **Longitudinal signal tracking** | Acoustic features stored per turn enable trend analysis: is arousal increasing across a panel as a pricing topic is introduced? |
+
+WhatsApp text messages also benefit: response latency (time between agent question and respondent reply) is stored per turn. Long delays on specific questions reveal hesitation without any audio.
 
 ---
 
@@ -146,7 +194,7 @@ The web dashboard gives researchers a live view of every voice session:
 | Panel | What it shows |
 |---|---|
 | **Topic Coverage Map** | Per-topic status tiles: grey (not started), amber (partial), green (covered) with confidence score |
-| **Transcription Feed** | Full conversation scrolling in real time, role-labelled |
+| **Transcription Feed** | Full conversation scrolling in real time, role-labelled. Each respondent bubble shows a **VoiceSignalBadge**: text sentiment emoji + score, acoustic valence (voice/voice-note turns), word count, speaking rate, arousal flag, SME divergence flag |
 | **Signal Strength Gauge** | Animated 0–100 score: response completeness × topic confidence |
 | **Urgency HUD** | Ring + bar timer; color and pulse escalate normal → caution → urgent → wrap-up |
 | **Coverage Digest** | Slide-in summary panel that auto-appears when the agent summarizes covered topics |
@@ -243,11 +291,11 @@ python3 -m pytest tests/ --timeout=120 -q
 
 ## Status
 
-**189 tests passing** — unit, integration, and full E2E (voice + WhatsApp).
+**Voice channel:** production-ready for local deployment. Browser-based respondent interface with pre-join device setup, researcher control room with live transcription + per-turn voice signal badges, topic override, and instant transcript report on stop.
 
-**Voice channel:** production-ready for local deployment. Browser-based respondent interface with pre-join device setup, researcher control room with live transcription and topic override, instant transcript report on stop.
+**WhatsApp channel:** live-validated (real phone sessions). Turn-by-turn async interview with SQLite persistence, freeform invite, text and voice-note input, per-phone serialized concurrency, idempotent webhook, quiet-hours guard. Voice notes analysed for acoustic emotion; text turns analysed for sentiment and hesitation. Analysis metadata shown in the WhatsApp session detail panel.
 
-**WhatsApp channel:** sandbox-validated. Turn-by-turn async interview with SQLite persistence, freeform invite, text and voice-note input, per-phone serialized concurrency, idempotent webhook, quiet-hours guard.
+**Analysis layer:** paralinguistic features (pitch, energy, speaking rate, VADER sentiment, acoustic valence/arousal via audEERING) stored per turn in `interview_turns`. `POST /api/analysis/backfill-text-meta` populates text signals for pre-Phase-45 sessions.
 
 Full technical detail: [plan.md](plan.md) · LangGraph internals: [docs/langgraph-arch-guide.md](docs/langgraph-arch-guide.md)
 

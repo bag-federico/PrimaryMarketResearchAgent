@@ -55,7 +55,11 @@ def _state_to_snapshot(state: InterviewState) -> dict[str, Any]:
         elif isinstance(msg, dict):
             content = msg.get("content", "")
 
-        recent_history.append({"type": msg_type, "content": content[:500]})
+        entry: dict = {"type": msg_type, "content": content[:500]}
+        # Phase 45: preserve voice_meta from livekit_agent conversation_history entries
+        if isinstance(msg, dict) and msg.get("voice_meta"):
+            entry["voice_meta"] = msg["voice_meta"]
+        recent_history.append(entry)
 
     return {
         "topic_coverage": state.get("topic_coverage", {}),

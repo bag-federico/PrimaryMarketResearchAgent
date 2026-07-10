@@ -32,10 +32,26 @@ export interface InterviewStateSnapshot {
   timestamp: number
 }
 
+export interface VoiceMeta {
+  acoustic_valence: number | null
+  acoustic_arousal: number | null
+  text_valence: number | null
+  text_acoustic_divergence: number | null
+  sme_review_flag: boolean
+  sme_flag_reason: string | null
+  hesitation_count: number
+  message_word_count: number
+  speaking_rate_wpm: number | null
+  pause_before_ms: number | null
+  response_latency_ms: number | null
+  energy_rms: number | null
+}
+
 export interface ConversationMessage {
   type: 'human' | 'ai'
   content: string
   timestamp: number
+  voice_meta?: VoiceMeta
 }
 
 export interface InterviewListItem {

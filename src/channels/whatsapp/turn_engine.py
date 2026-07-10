@@ -98,8 +98,6 @@ class TurnEngine:
         self._phone_locks: dict[str, asyncio.Lock] = {}
         # interview_id -> research topics (set at kickoff, used for initial state)
         self._session_topics: dict[str, list[str]] = {}
-        # interview_id -> running turn counter for interview_turns.turn_number
-        self._turn_counters: dict[str, int] = {}
 
     @property
     def config(self) -> WhatsAppConfig:
@@ -166,15 +164,16 @@ class TurnEngine:
             await self._handle_opt_out(session)
             return None
 
-        # 3. Voice note transcription
+        # 3. Voice note transcription + Phase 45 paralinguistic analysis
         respondent_input = body
         modality = "voice_note" if (num_media > 0 and self._config.accept_voice_notes) else "text"
+        _voice_meta = None   # populated below for both voice notes and text
+
         if modality == "voice_note" and voice_note_url:
-            respondent_input = await self._transcribe_voice_note(
+            respondent_input, _voice_meta = await self._transcribe_and_analyse_voice_note(
                 voice_note_url, media_content_type=media_content_type
             )
             if not respondent_input:
-                # Transcription failed — tell respondent rather than forwarding silence to graph.
                 sender = WhatsAppSender(self._config, self._db)
                 try:
                     await sender.send_freeform(
@@ -186,6 +185,29 @@ class TurnEngine:
                     pass
                 logger.warning("Voice note transcription failed for phone=%s — asked to resend as text", phone)
                 return None
+        else:
+            # Text message — compute response latency + text sentiment (no audio)
+            try:
+                from src.analysis.voice_features import analyse_text_only
+                latency_ms = None
+                if session.last_outbound_at:
+                    last_out = _parse_iso(session.last_outbound_at)
+                    if last_out:
+                        latency_ms = int(
+                            (datetime.now(timezone.utc) - last_out).total_seconds() * 1000
+                        )
+                _voice_meta = analyse_text_only(body, response_latency_ms=latency_ms)
+            except Exception as _vex:
+                logger.debug("Text analysis failed (non-fatal): %s", _vex)
+
+        # Build voice signal text for LLM prompt injection (WhatsApp path via graph state)
+        _voice_signal = ""
+        if _voice_meta is not None:
+            try:
+                from src.analysis.voice_features import build_voice_signal_text
+                _voice_signal = build_voice_signal_text(_voice_meta)
+            except Exception:
+                pass
 
         # 4. Check turn budget
         if session.turn_count >= session.max_turns:
@@ -197,7 +219,7 @@ class TurnEngine:
         if gap_seconds > _REENGAGEMENT_GAP_HOURS * 3600:
             body = await self._inject_recap(body, session, interview_id)
 
-        # 6. Advance graph one turn
+        # 6. Advance graph one turn (inject voice_signal into state for interviewer_node)
         sender = WhatsAppSender(self._config, self._db)
         try:
             result = await self._advance_graph(
@@ -205,6 +227,7 @@ class TurnEngine:
                 respondent_input=respondent_input,
                 modality=modality,
                 session=session,
+                voice_signal=_voice_signal,
             )
         except Exception:
             logger.exception("Graph advance failed for phone=%s", phone)
@@ -241,7 +264,9 @@ class TurnEngine:
         await self._sessions.touch_outbound(interview_id)
 
         # Persist structured turn rows (best-effort, non-blocking)
-        topic = result.get("topic_coverage") and next(
+        # Use current_topic from the graph state — it reflects what was actually
+        # being discussed this turn, not a guess derived from coverage order.
+        topic = result.get("current_topic") or next(
             (k for k, v in result.get("topic_coverage", {}).items() if v != "unaddressed"),
             None,
         )
@@ -251,6 +276,7 @@ class TurnEngine:
             interviewer_text=shaped,
             modality=modality,
             topic=topic,
+            voice_meta=_voice_meta,
         )
 
         return utterance
@@ -395,6 +421,7 @@ class TurnEngine:
         respondent_input: str,
         modality: str,
         session: WaSession,
+        voice_signal: str = "",
     ) -> dict[str, Any]:
         """Advance the LangGraph interview by exactly one interviewer turn.
 
@@ -435,20 +462,17 @@ class TurnEngine:
 
         try:
             if is_fresh:
-                # First turn: run interviewer to generate the opening question.
-                # No prior answer to evaluate — just generate the first question.
                 result = await app.ainvoke(dict(self._initial_states[interview_id]), config)
             else:
-                # Subsequent turns: inject the respondent's answer, resume.
-                # _async_input is consumed by listen_and_evaluate_node and cleared.
-                # conversation_history uses add_messages reducer — appends the message.
-                result = await app.ainvoke(
-                    {
-                        "_async_input": respondent_input,
-                        "conversation_history": [HumanMessage(content=respondent_input)],
-                    },
-                    config,
-                )
+                # Phase 45: inject voice_signal alongside the respondent answer.
+                # listen_and_evaluate_node consumes and clears it.
+                resume_input: dict[str, Any] = {
+                    "_async_input": respondent_input,
+                    "conversation_history": [HumanMessage(content=respondent_input)],
+                }
+                if voice_signal:
+                    resume_input["voice_signal"] = voice_signal
+                result = await app.ainvoke(resume_input, config)
         except Exception as e:
             logger.error("Graph ainvoke failed: %s", e)
             raise
@@ -458,6 +482,7 @@ class TurnEngine:
             "route": result.get("next_step", "listen_and_evaluate"),
             "turn_count": result.get("turn_count", 0),
             "topic_coverage": result.get("topic_coverage", {}),
+            "current_topic": result.get("current_topic", ""),
             "next_step": result.get("next_step", "listen_and_evaluate"),
             "urgency_level": result.get("urgency_level", "normal"),
         }
@@ -546,31 +571,54 @@ class TurnEngine:
         interviewer_text: str,
         modality: str,
         topic: str | None,
+        voice_meta: "VoiceMetadata | None" = None,
     ) -> None:
-        """Write respondent + interviewer turns to interview_turns (best-effort)."""
+        """Write respondent + interviewer turns to interview_turns (best-effort).
+        Phase 45: also writes paralinguistic/emotion metadata for the respondent turn.
+
+        Turn numbers are derived from the DB (MAX existing + 1) rather than an
+        in-memory counter so they survive process restarts. The TurnEngine is
+        recreated on every webhook call, so _turn_counters would always reset to 0
+        and cause duplicate turn_number=1 inserts (silently skipped by INSERT OR IGNORE)
+        for every turn after the first.
+        """
         if not self._interviews:
             return
         try:
-            n = self._turn_counters.get(interview_id, 0)
-            n += 1
-            await self._interviews.record_turn(
+            # Compute next turn slot from DB — resilient to process restarts
+            async with self._interviews._conn.execute(
+                "SELECT COALESCE(MAX(turn_number), 0) FROM interview_turns WHERE interview_id = ?",
+                (interview_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            max_n = row[0] if row else 0
+            respondent_n = max_n + 1
+            interviewer_n = max_n + 2
+
+            respondent_turn_id = await self._interviews.record_turn(
                 interview_id=interview_id,
-                turn_number=n * 2 - 1,
+                turn_number=respondent_n,
                 role="respondent",
                 content=respondent_text,
                 topic=topic,
                 modality=modality,
             )
+            # Phase 45: write voice/text metadata immediately after the turn row
+            if voice_meta is not None and respondent_turn_id is not None:
+                try:
+                    await self._interviews.update_turn_voice_metadata(respondent_turn_id, voice_meta)
+                except Exception as vm_err:
+                    logger.debug("Voice metadata write failed (non-fatal): %s", vm_err)
+
             if interviewer_text:
                 await self._interviews.record_turn(
                     interview_id=interview_id,
-                    turn_number=n * 2,
+                    turn_number=interviewer_n,
                     role="interviewer",
                     content=interviewer_text,
                     topic=topic,
                     modality="text",
                 )
-            self._turn_counters[interview_id] = n
         except Exception as e:
             logger.debug("Failed to persist WA turns for %s: %s", interview_id, e)
 
@@ -717,6 +765,126 @@ class TurnEngine:
                         os.unlink(path)
                     except OSError:
                         pass
+
+    async def _transcribe_and_analyse_voice_note(
+        self,
+        url: str,
+        media_content_type: str | None = None,
+    ) -> tuple[str, "VoiceMetadata | None"]:
+        """Download, transcribe, and run Phase 45 paralinguistic analysis on a voice note.
+
+        Returns (transcript, VoiceMetadata | None). The WAV bytes are analysed
+        before the temp files are deleted so no additional disk I/O is needed.
+        """
+        from src.analysis.voice_features import analyse_voice
+
+        import tempfile
+        import aiohttp
+
+        audio_bytes = b""
+        try:
+            auth = aiohttp.BasicAuth(self._config.account_sid, self._config.auth_token)
+            async with aiohttp.ClientSession() as http:
+                async with http.get(url, auth=auth) as resp:
+                    if resp.status != 200:
+                        logger.warning("Voice note download failed: HTTP %d", resp.status)
+                        return "", None
+                    audio_bytes = await resp.read()
+        except Exception:
+            logger.warning("Failed to download voice note from %s", url, exc_info=True)
+            return "", None
+
+        if not audio_bytes:
+            return "", None
+
+        content_type = (media_content_type or "audio/ogg").lower()
+        src_suffix = ".ogg"
+        if "mp4" in content_type or "m4a" in content_type:
+            src_suffix = ".m4a"
+        elif "mp3" in content_type or "mpeg" in content_type:
+            src_suffix = ".mp3"
+        elif "amr" in content_type:
+            src_suffix = ".amr"
+
+        temp_src = temp_wav = None
+        transcript = ""
+        wav_bytes = b""
+
+        try:
+            with tempfile.NamedTemporaryFile(suffix=src_suffix, delete=False) as f:
+                f.write(audio_bytes)
+                temp_src = f.name
+
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                temp_wav = f.name
+
+            ffmpeg_proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-i", temp_src,
+                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                temp_wav,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, ffmpeg_err = await ffmpeg_proc.communicate()
+            if ffmpeg_proc.returncode != 0:
+                logger.warning("ffmpeg conversion failed: %s", ffmpeg_err.decode()[:300])
+                return "", None
+
+            # Read WAV bytes for emotion analysis before Whisper deletes them
+            with open(temp_wav, "rb") as wf:
+                wav_bytes = wf.read()
+
+            whisper_bin = os.environ.get("WHISPER_BIN", "whisper-cli")
+            model = os.environ.get("WHISPER_MODEL", "")
+            cmd = [whisper_bin, "-f", temp_wav]
+            if model:
+                cmd += ["-m", model]
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                logger.warning("Whisper timed out transcribing voice note")
+                return "", None
+
+            if proc.returncode != 0:
+                logger.warning("Whisper failed (rc=%d)", proc.returncode)
+                return "", None
+
+            raw = stdout.decode("utf-8", errors="ignore")
+            lines = []
+            for line in raw.splitlines():
+                line = re.sub(r"\[[\d:.,\s]+-->\s*[\d:.,\s]+\]\s*", "", line).strip()
+                if line and not line.startswith("whisper_"):
+                    lines.append(line)
+            transcript = " ".join(lines).strip()
+            logger.info("Voice note transcribed (%d chars)", len(transcript))
+
+        except Exception:
+            logger.warning("Voice note transcription error", exc_info=True)
+            return "", None
+        finally:
+            for path in (temp_src, temp_wav):
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+
+        # Phase 45: run paralinguistic + emotion analysis on the WAV
+        voice_meta = None
+        if wav_bytes and transcript:
+            try:
+                voice_meta = await asyncio.to_thread(analyse_voice, wav_bytes, transcript, None)
+            except Exception as exc:
+                logger.debug("Voice analysis on note failed (non-fatal): %s", exc)
+
+        return transcript, voice_meta
 
     def _gap_seconds(self, session: WaSession) -> float:
         """Seconds since last inbound activity."""

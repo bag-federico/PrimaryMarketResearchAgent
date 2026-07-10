@@ -200,6 +200,24 @@ class InterviewRepository:
         for migration in (
             "ALTER TABLE interview_turns ADD COLUMN quality_pass INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE interview_turns ADD COLUMN embedding BLOB",
+            # Phase 45 — paralinguistic + dimensional emotion columns
+            "ALTER TABLE interview_turns ADD COLUMN pitch_mean_hz REAL",
+            "ALTER TABLE interview_turns ADD COLUMN pitch_std_hz REAL",
+            "ALTER TABLE interview_turns ADD COLUMN speaking_rate_wpm REAL",
+            "ALTER TABLE interview_turns ADD COLUMN energy_rms REAL",
+            "ALTER TABLE interview_turns ADD COLUMN voice_quality_hnr REAL",
+            "ALTER TABLE interview_turns ADD COLUMN duration_ms INTEGER",
+            "ALTER TABLE interview_turns ADD COLUMN pause_before_ms INTEGER",
+            "ALTER TABLE interview_turns ADD COLUMN response_latency_ms INTEGER",
+            "ALTER TABLE interview_turns ADD COLUMN hesitation_count INTEGER",
+            "ALTER TABLE interview_turns ADD COLUMN message_word_count INTEGER",
+            "ALTER TABLE interview_turns ADD COLUMN acoustic_valence REAL",
+            "ALTER TABLE interview_turns ADD COLUMN acoustic_arousal REAL",
+            "ALTER TABLE interview_turns ADD COLUMN acoustic_dominance REAL",
+            "ALTER TABLE interview_turns ADD COLUMN text_valence REAL",
+            "ALTER TABLE interview_turns ADD COLUMN text_acoustic_divergence REAL",
+            "ALTER TABLE interview_turns ADD COLUMN sme_review_flag INTEGER DEFAULT 0",
+            "ALTER TABLE interview_turns ADD COLUMN sme_flag_reason TEXT",
         ):
             try:
                 await conn.execute(migration)
@@ -408,6 +426,15 @@ class InterviewRepository:
             rows = await cur.fetchall()
         return [self._row_to_turn(r) for r in rows]
 
+    async def get_turns_with_metadata(self, interview_id: str) -> list[dict]:
+        """Return all turns for an interview including Phase 45 voice/emotion columns."""
+        async with self._conn.execute(
+            "SELECT * FROM interview_turns WHERE interview_id = ? ORDER BY turn_number, role",
+            (interview_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
+
     async def get_unembedded_turns(self, limit: int = 50) -> list[TurnRecord]:
         """Return respondent turns that have no embedding yet."""
         async with self._conn.execute(
@@ -423,6 +450,61 @@ class InterviewRepository:
             (embedding, turn_id),
         )
         await self._conn.commit()
+
+    async def update_turn_voice_metadata(self, turn_id: int, meta: "VoiceMetadata") -> None:
+        """Persist Phase 45 paralinguistic + emotion metadata for one turn."""
+        await self._conn.execute(
+            """UPDATE interview_turns SET
+               pitch_mean_hz=?, pitch_std_hz=?, speaking_rate_wpm=?,
+               energy_rms=?, voice_quality_hnr=?, duration_ms=?,
+               pause_before_ms=?, response_latency_ms=?,
+               hesitation_count=?, message_word_count=?,
+               acoustic_valence=?, acoustic_arousal=?, acoustic_dominance=?,
+               text_valence=?, text_acoustic_divergence=?,
+               sme_review_flag=?, sme_flag_reason=?
+               WHERE id=?""",
+            (
+                meta.pitch_mean_hz, meta.pitch_std_hz, meta.speaking_rate_wpm,
+                meta.energy_rms, meta.voice_quality_hnr, meta.duration_ms,
+                meta.pause_before_ms, meta.response_latency_ms,
+                meta.hesitation_count, meta.message_word_count,
+                meta.acoustic_valence, meta.acoustic_arousal, meta.acoustic_dominance,
+                meta.text_valence, meta.text_acoustic_divergence,
+                1 if meta.sme_review_flag else 0, meta.sme_flag_reason,
+                turn_id,
+            ),
+        )
+        await self._conn.commit()
+
+    async def get_sme_flagged_turns(
+        self,
+        interview_ids: list[str] | None = None,
+    ) -> list[dict]:
+        """Return turns flagged for SME review, ordered by divergence descending."""
+        if interview_ids:
+            placeholders = ",".join("?" * len(interview_ids))
+            sql = (
+                f"SELECT id, interview_id, turn_number, role, content, topic, "
+                f"acoustic_valence, acoustic_arousal, text_valence, "
+                f"text_acoustic_divergence, sme_flag_reason, created_at "
+                f"FROM interview_turns "
+                f"WHERE sme_review_flag=1 AND interview_id IN ({placeholders}) "
+                f"ORDER BY text_acoustic_divergence DESC"
+            )
+            params: tuple = tuple(interview_ids)
+        else:
+            sql = (
+                "SELECT id, interview_id, turn_number, role, content, topic, "
+                "acoustic_valence, acoustic_arousal, text_valence, "
+                "text_acoustic_divergence, sme_flag_reason, created_at "
+                "FROM interview_turns "
+                "WHERE sme_review_flag=1 "
+                "ORDER BY text_acoustic_divergence DESC"
+            )
+            params = ()
+        async with self._conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows]
 
     def _row_to_turn(self, row: aiosqlite.Row) -> TurnRecord:
         qp = row["quality_pass"] if "quality_pass" in row.keys() else 1

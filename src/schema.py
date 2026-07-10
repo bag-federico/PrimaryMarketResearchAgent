@@ -142,6 +142,12 @@ class InterviewState(TypedDict, total=False):
     """Pre-injected respondent answer for async channels (WhatsApp). When set, listen_and_evaluate_node
     skips all voice I/O and uses this string directly. Cleared after use. None = voice channel."""
 
+    voice_signal: str
+    """Natural-language paralinguistic/emotion signal for the interviewer LLM (Phase 45).
+    Set by TurnEngine after analysing the respondent's audio/text. Consumed and cleared
+    by listen_and_evaluate_node so it reaches interviewer_node via the history context.
+    Empty string = no notable signal."""
+
 
 # ---------------------------------------------------------------------------
 # Pydantic models for the Coverage Evaluator

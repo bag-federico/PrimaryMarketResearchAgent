@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { ConversationMessage } from '@/types/interview'
+import VoiceSignalBadge from '@/components/VoiceSignalBadge'
 
 interface TranscriptionFeedProps {
   messages: ConversationMessage[]
@@ -36,7 +37,8 @@ function TranscriptionFeed({ messages }: TranscriptionFeedProps) {
           key={i}
           style={{
             display: 'flex',
-            justifyContent: msg.type === 'human' ? 'flex-end' : 'flex-start',
+            flexDirection: 'column',
+            alignItems: msg.type === 'human' ? 'flex-end' : 'flex-start',
           }}
         >
           <div
@@ -58,6 +60,11 @@ function TranscriptionFeed({ messages }: TranscriptionFeedProps) {
             <div style={{ fontSize: 9, opacity: 0.5, marginTop: 4 }}>
               {new Date(msg.timestamp * 1000).toLocaleTimeString()}
             </div>
+
+            {/* Phase 45: emotion + paralinguistic metadata below respondent bubbles */}
+            {msg.type === 'human' && msg.voice_meta && (
+              <VoiceSignalBadge meta={msg.voice_meta} />
+            )}
           </div>
         </div>
       ))}

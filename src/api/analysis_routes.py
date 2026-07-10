@@ -17,6 +17,10 @@ Routes (Phase 42e):
   GET  /api/analysis/trends/{run_id}     — retrieve persisted TrendResult
   GET  /api/analysis/trends/{run_id}/timeline  — time-bucketed cluster counts
   POST /api/analysis/trends/compare      — compare two runs → ClusterDelta
+
+Routes (Phase 45):
+  GET  /api/analysis/sme-review          — turns flagged for SME review (text–acoustic divergence)
+  POST /api/analysis/backfill-text-meta  — backfill VADER + hesitation for existing turns
 """
 
 from __future__ import annotations
@@ -764,3 +768,114 @@ async def compare_trend_runs(
         run_id_2=run_id_2,
         matches=[ClusterMatch(**m) for m in matches],
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 45 — SME review endpoint
+# ---------------------------------------------------------------------------
+
+class SmeReviewTurn(BaseModel):
+    turn_id: int
+    interview_id: str
+    turn_number: int
+    role: str
+    content: str
+    topic: str | None
+    acoustic_valence: float | None
+    acoustic_arousal: float | None
+    text_valence: float | None
+    text_acoustic_divergence: float | None
+    sme_flag_reason: str | None
+    created_at: str
+
+
+@router.get("/turns/{interview_id}")
+async def get_turns_with_metadata(
+    interview_id: str,
+    repo: Annotated[InterviewRepository, Depends(_repo_dep)] = None,
+):
+    """Return all turns for an interview with Phase 45 voice/emotion metadata."""
+    rows = await repo.get_turns_with_metadata(interview_id)
+    # Remove binary blobs (embedding) before JSON serialisation
+    for r in rows:
+        r.pop("embedding", None)
+    return rows
+
+
+@router.get("/sme-review", response_model=list[SmeReviewTurn])
+async def get_sme_flagged_turns(
+    interview_ids: str | None = None,   # comma-separated list; None = all interviews
+    repo: Annotated[InterviewRepository, Depends(_repo_dep)] = None,
+):
+    """Return turns where acoustic and text sentiment diverge significantly.
+
+    These turns are candidates for SME (subject-matter expert) review —
+    they may indicate social-desirability masking, stress behind positive
+    framing, or other signal patterns that warrant human interpretation.
+
+    Results are ordered by text_acoustic_divergence descending.
+    """
+    id_list = [i.strip() for i in interview_ids.split(",") if i.strip()] if interview_ids else None
+    rows = await repo.get_sme_flagged_turns(interview_ids=id_list)
+    return [
+        SmeReviewTurn(
+            turn_id=r["id"],
+            interview_id=r["interview_id"],
+            turn_number=r["turn_number"],
+            role=r["role"],
+            content=r["content"],
+            topic=r.get("topic"),
+            acoustic_valence=r.get("acoustic_valence"),
+            acoustic_arousal=r.get("acoustic_arousal"),
+            text_valence=r.get("text_valence"),
+            text_acoustic_divergence=r.get("text_acoustic_divergence"),
+            sme_flag_reason=r.get("sme_flag_reason"),
+            created_at=r.get("created_at", ""),
+        )
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 45 — Backfill text-based metadata for existing turns
+# ---------------------------------------------------------------------------
+
+@router.post("/backfill-text-meta")
+async def backfill_text_metadata(
+    repo: Annotated[InterviewRepository, Depends(_repo_dep)] = None,
+):
+    """Backfill VADER sentiment + hesitation count for respondent turns with no metadata.
+
+    Audio-derived fields (pitch, energy, acoustic emotion) are skipped — original
+    audio is no longer available. Text signals are fast to compute from stored content.
+    Safe to call multiple times — skips turns that already have text_valence set.
+    """
+    from src.analysis.voice_features import analyse_text_only
+
+    async with repo._conn.execute(
+        """SELECT id, content FROM interview_turns
+           WHERE role = 'respondent' AND text_valence IS NULL AND content IS NOT NULL
+           ORDER BY id"""
+    ) as cur:
+        rows = await cur.fetchall()
+
+    updated = 0
+    for row in rows:
+        turn_id, content = row["id"], row["content"]
+        if not (content and content.strip()):
+            continue
+        try:
+            meta = analyse_text_only(content)
+            await repo._conn.execute(
+                """UPDATE interview_turns
+                   SET text_valence=?, hesitation_count=?, message_word_count=?
+                   WHERE id=?""",
+                (meta.text_valence, meta.hesitation_count, meta.message_word_count, turn_id),
+            )
+            updated += 1
+        except Exception:
+            pass
+
+    await repo._conn.commit()
+    return {"updated": updated, "skipped": len(rows) - updated}
+
