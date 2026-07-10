@@ -12,6 +12,10 @@ This project tests one specific claim in that thesis: can an AI agent not just c
 
 ---
 
+**Disclaimer:** This is a personal, independent project developed on my own time and equipment. It is not affiliated with, sponsored by, or connected to my current or any previous employer, and does not use or reference any employer data, systems, or confidential information. All views, code, and content here are my own.
+
+---
+
 ## Why I Built It
 
 Qualitative research is the most powerful tool in a researcher's kit and the one that scales worst. A trained moderator runs three or four interviews a day. Recruiting, scheduling, briefing, conducting, transcribing, and coding takes weeks per study. Most teams skip it and rely on surveys that tell them what customers chose, never why.
