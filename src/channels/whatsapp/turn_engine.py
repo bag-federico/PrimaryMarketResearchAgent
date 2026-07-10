@@ -254,18 +254,10 @@ class TurnEngine:
             return None
 
         shaped = self._shaper.shape(utterance)
-        try:
-            await sender.send_freeform(phone, shaped, interview_id)
-        except WindowClosedError:
-            await self._sessions.transition(interview_id, "awaiting_respondent")
-            logger.info("Messaging window closed for phone=%s — status set to awaiting_respondent", phone)
-            return None
 
-        await self._sessions.touch_outbound(interview_id)
-
-        # Persist structured turn rows (best-effort, non-blocking)
-        # Use current_topic from the graph state — it reflects what was actually
-        # being discussed this turn, not a guess derived from coverage order.
+        # Persist turn rows before sending — send errors (e.g. Twilio 429) must not
+        # prevent the turn from being recorded, since the graph checkpoint was already
+        # updated inside _advance_graph.
         topic = result.get("current_topic") or next(
             (k for k, v in result.get("topic_coverage", {}).items() if v != "unaddressed"),
             None,
@@ -278,6 +270,15 @@ class TurnEngine:
             topic=topic,
             voice_meta=_voice_meta,
         )
+
+        try:
+            await sender.send_freeform(phone, shaped, interview_id)
+        except WindowClosedError:
+            await self._sessions.transition(interview_id, "awaiting_respondent")
+            logger.info("Messaging window closed for phone=%s — status set to awaiting_respondent", phone)
+            return None
+
+        await self._sessions.touch_outbound(interview_id)
 
         return utterance
 

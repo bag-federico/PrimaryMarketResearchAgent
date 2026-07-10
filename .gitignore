@@ -15,3 +15,6 @@ interview_report_*.md
 # Landing page — deployed separately via Vercel
 SONDEA_HTML/
 sondea_HTML/
+
+# Personal brand framework — local reference only, not part of the repo
+REPO_BRAND_FRAMEWORK.md
